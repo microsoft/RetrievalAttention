@@ -19,10 +19,9 @@ class flash_attn_cache(KV_Cache):
         dtype: torch.dtype,
         layer_mapping: dict,
         prefill_bsz: int,
-        num_gpus: int,
-        model_size: int
+        num_gpus: int
     ) -> None:
-        super().__init__(layer_num, batch_size, max_length, num_key_value_heads, num_heads, head_dim, dtype, layer_mapping, prefill_bsz, num_gpus, model_size)
+        super().__init__(layer_num, batch_size, max_length, num_key_value_heads, num_heads, head_dim, dtype, layer_mapping, prefill_bsz, num_gpus)
         self.device_list = sorted(set(self.layer_mapping.values()), key=lambda x: int(x.split(':')[-1]))
 
         self.valid_start_list = valid_start  # start index of valid tokens for each batch
@@ -70,8 +69,13 @@ class flash_attn_cache(KV_Cache):
     
     # decide whether to pre-allocate GPU memory before prefilling
     def pre_allocate_decision(self):
-        kv_consumption = (2 * self.layer_num * self.batch_size * self.max_length * self.kv_head * self.head_dim * 2) / 1024 / 1024 / 1024
-        return self.free_memory > kv_consumption * 1.3
+        per_layer_gb = (2 * self.batch_size * self.max_length * self.kv_head * self.head_dim * 2) / 1024 / 1024 / 1024
+        for device_idx in self.device_list:
+            n_layers = sum(1 for ldx in range(self.layer_num) if self.layer_mapping[str(ldx)] == device_idx)
+            free_gb = torch.cuda.mem_get_info(device_idx)[0] / 1024 / 1024 / 1024
+            if free_gb - self.prefill_consumption <= per_layer_gb * n_layers * 1.3:
+                return False
+        return True
     
     def move_gpu(self):
         if not self.allocated:

@@ -301,21 +301,21 @@ def find_blocks_chunked(
     input_tensor, current_index, threshold, num_to_choose, decoding: bool, mode: str = "both", causal=True
 ):
     """
-    Finds and selects relevant blocks of attention for transformer-based models based on a 
-    threshold or a predefined number of blocks.
+        Finds and selects relevant blocks of attention for transformer-based models based on a 
+        threshold or a predefined number of blocks.
 
-    Parameters:
-    - input_tensor (torch.Tensor): The input tensor of shape (batch_size, head_num, chunk_num, block_num).
-    - current_index (int): The current index in the sequence processing.
-    - threshold (float or None): A threshold value used to determine the minimum attention weight sum.
-    - num_to_choose (int or None): The number of blocks to be selected, ensuring sufficient information retrieval.
-    - decoding (bool): If True, operates in decoding mode; otherwise, it's in encoding mode.
-    - mode (str): Defines the processing mode, either 'both', 'prefill', or 'decode'.
-    - causal (bool): If True, applies causal masking to prevent future information leakage.
+        Parameters:
+        - input_tensor (torch.Tensor): The input tensor of shape (batch_size, head_num, chunk_num, block_num).
+        - current_index (int): The current index in the sequence processing.
+        - threshold (float or None): A threshold value used to determine the minimum attention weight sum.
+        - num_to_choose (int or None): The number of blocks to be selected, ensuring sufficient information retrieval.
+        - decoding (bool): If True, operates in decoding mode; otherwise, it's in encoding mode.
+        - mode (str): Defines the processing mode, either 'both', 'prefill', or 'decode'.
+        - causal (bool): If True, applies causal masking to prevent future information leakage.
 
-    Returns:
-    - torch.Tensor: A boolean mask of shape (batch_size, head_num, chunk_num, block_num),
-    indicating which blocks should be attended to.
+        Returns:
+        - torch.Tensor: A boolean mask of shape (batch_size, head_num, chunk_num, block_num),
+        indicating which blocks should be attended to.
     """
     assert threshold is None or num_to_choose is None
     batch_size, head_num, chunk_num, block_num = input_tensor.shape
@@ -398,7 +398,7 @@ def find_blocks_chunked(
             index = torch.where(index_mask,index,0)
             mask = mask.view(batch_size,head_num*chunk_num,block_num)
             index = index.view(batch_size,head_num*chunk_num,block_num)
-            mask[:,torch.arange(mask.shape[1], device=mask.device).unsqueeze(dim=-1),index] = True
+            mask.scatter_(-1, index, True)
             mask = mask.view(batch_size,head_num,chunk_num,block_num)
             # assert(bool((torch.where(mask,input_tensor,0).sum(dim=-1,keepdim=True) >= required_sum*0.99).all()))
         else:
@@ -420,11 +420,7 @@ def find_blocks_chunked(
             index = torch.where(index_mask, index, 0)
             mask = mask.view(batch_size, head_num * chunk_num, block_num)
             index = index.view(batch_size, head_num * chunk_num, block_num)
-            mask[
-                :,
-                torch.arange(mask.shape[1], device=mask.device).unsqueeze(dim=-1),
-                index,
-            ] = True
+            mask.scatter_(-1, index, True)
             mask = mask.view(batch_size, head_num, chunk_num, block_num)
     else:
         raise NotImplementedError("block num chunk prefill not impleted")

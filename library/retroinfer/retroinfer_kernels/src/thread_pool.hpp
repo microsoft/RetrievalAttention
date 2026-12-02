@@ -55,8 +55,21 @@ void MyThreadPool::Start(uint32_t num_threads) {
         num_threads = std::thread::hardware_concurrency();
     }
 
+    // Bind worker threads to CPUs allowed by the current process affinity (e.g. numactl / taskset / cgroup).
+    cpu_set_t allowed;
+    CPU_ZERO(&allowed);
+    std::vector<uint32_t> allowed_cpus;
+    if (sched_getaffinity(0, sizeof(cpu_set_t), &allowed) == 0) {
+        for (uint32_t cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
+            if (CPU_ISSET(cpu, &allowed)) {
+                allowed_cpus.push_back(cpu);
+            }
+        }
+    }
+
     for (uint32_t ii = 0; ii < num_threads; ++ii) {
-        threads.emplace_back(std::thread(&MyThreadPool::ThreadLoop, this, ii));
+        uint32_t cpu_id = allowed_cpus.empty() ? ii : allowed_cpus[ii % allowed_cpus.size()];
+        threads.emplace_back(std::thread(&MyThreadPool::ThreadLoop, this, cpu_id));
     }
 
     num_tasks = 0;

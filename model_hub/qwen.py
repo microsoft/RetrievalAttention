@@ -1,12 +1,11 @@
 import gc
-import re
 import math
 import torch
 import torch.nn.functional as F
 import flashinfer
 from transformers import AutoTokenizer, Qwen2ForCausalLM, Qwen2Config
 from .LLM import LLM
-from cache_hub import flash_attn_cache, retroinfer_cache, retroinfer_cache_gpu
+from cache_hub import flash_attn_cache, retroinfer_cache
 from attn_hub import full_decode_attn, retroinfer_decode_attn, \
                      full_prefill_attn, prefill_xattn, prefill_minfer
 from .xattn_thresholds import qwen_25_7b_8_thresholds, qwen_25_72b_8_thresholds
@@ -125,7 +124,7 @@ class QwenModel(LLM):
 
 
     def init_model(self):
-        hf_qwen = Qwen2ForCausalLM.from_pretrained(self.model_name, torch_dtype=self.dtype)
+        hf_qwen = Qwen2ForCausalLM.from_pretrained(self.model_name, dtype=self.dtype)
 
         self.num_gpus = torch.cuda.device_count() if self.device_map == 'auto' else 1
         if self.device_map == 'auto' and self.num_gpus == 1:
@@ -157,10 +156,14 @@ class QwenModel(LLM):
 
         else:   # multi GPUs
             self.gpu_ids = list(range(self.num_gpus))
-            self.layer_interval = (self.num_layers + self.num_gpus - 1) // self.num_gpus
+            base, rem = divmod(self.num_layers, self.num_gpus)
             self.layer_mapping = {}
-            for ldx in range(0, self.num_layers):
-                self.layer_mapping.update({str(ldx): f'cuda:{ldx // self.layer_interval}'})
+            ldx = 0
+            for gpu_id in range(self.num_gpus):
+                count = base + (1 if (gpu_id >= self.num_gpus - rem if base > 0 else gpu_id < rem) else 0)
+                for _ in range(count):
+                    self.layer_mapping[str(ldx)] = f'cuda:{gpu_id}'
+                    ldx += 1
 
             self.embed_tokens = hf_qwen.model.embed_tokens.weight.detach().to(f'cuda:{self.gpu_ids[0]}', non_blocking=True)
             self.lm_head = hf_qwen.lm_head.weight.detach().to(f'cuda:{self.gpu_ids[0]}', non_blocking=True)
@@ -204,6 +207,7 @@ class QwenModel(LLM):
         # collect memory from previous kv_cache
         self.kv_cache = None
         gc.collect()
+        torch.cuda.empty_cache()
 
         qwen_config = attn_config
         
@@ -220,69 +224,44 @@ class QwenModel(LLM):
                 dtype = self.dtype,
                 layer_mapping = self.layer_mapping,
                 prefill_bsz = self.prefill_bsz,
-                num_gpus = self.num_gpus,
-                model_size = int(re.search(r'(\d+)[B]', self.model_name).group(1))
+                num_gpus = self.num_gpus
             )
         elif self.attention_type == 'RetroInfer':
             retroinfer_config = qwen_config.get(self.attention_type)
 
-            if retroinfer_config['gpu_only'] == True:   # GPU-only version
-                self.kv_cache = retroinfer_cache_gpu(
-                    valid_start = valid_start,
-                    layer_num = self.num_layers,
-                    batch_size = self.batch_size,
-                    max_length = self.max_new_length + self.input_length,
-                    num_key_value_heads = self.num_key_value_heads,
-                    num_heads = self.num_heads,
-                    head_dim = self.head_dim,
-                    dtype = self.dtype,
-                    layer_mapping = self.layer_mapping,
-                    max_new_length = self.max_new_length,
-                    static_pattern_start = retroinfer_config["static_pattern_start"],
-                    static_pattern_end = retroinfer_config["static_pattern_end"],
-                    core = retroinfer_config["core"],
-                    n_centroids = retroinfer_config["n_centroids"],
-                    n_segment = retroinfer_config["n_segment"],
-                    pages_per_cluster = retroinfer_config["pages_per_cluster"],
-                    retrieval_budget = retroinfer_config["retrieval_budget"],
-                    estimation_budget = retroinfer_config["estimation_budget"],
-                    buffer_cluster_num = retroinfer_config["buffer_cluster_num"],
-                    prefill_bsz = self.prefill_bsz,
-                    num_gpus = self.num_gpus,
-                    model_size = int(re.search(r'(\d+)[B]', self.model_name).group(1))
-                )
-            else:   # Offload version
-                self.kv_cache = retroinfer_cache(
-                    valid_start = valid_start,
-                    layer_num = self.num_layers,
-                    batch_size = self.batch_size,
-                    max_length = self.max_new_length + self.input_length,
-                    num_key_value_heads = self.num_key_value_heads,
-                    num_heads = self.num_heads,
-                    head_dim = self.head_dim,
-                    dtype = self.dtype,
-                    layer_mapping = self.layer_mapping,
-                    max_new_length = self.max_new_length,
-                    static_pattern_start = retroinfer_config["static_pattern_start"],
-                    static_pattern_end = retroinfer_config["static_pattern_end"],
-                    core = retroinfer_config["core"],
-                    n_centroids = retroinfer_config["n_centroids"],
-                    n_segment = retroinfer_config["n_segment"],
-                    pages_per_cluster = retroinfer_config["pages_per_cluster"],
-                    retrieval_budget = retroinfer_config["retrieval_budget"],
-                    estimation_budget = retroinfer_config["estimation_budget"],
-                    cache_ratio = retroinfer_config["cache_ratio"],
-                    buffer_cluster_num = retroinfer_config["buffer_cluster_num"],
-                    use_cuda_graph = retroinfer_config["use_cuda_graph"],
-                    prefill_bsz = self.prefill_bsz,
-                    num_gpus = self.num_gpus,
-                    model_size = int(re.search(r'(\d+)[B]', self.model_name).group(1))
-                )
+            self.kv_cache = retroinfer_cache(
+                valid_start = valid_start,
+                layer_num = self.num_layers,
+                batch_size = self.batch_size,
+                max_length = self.max_new_length + self.input_length,
+                num_key_value_heads = self.num_key_value_heads,
+                num_heads = self.num_heads,
+                head_dim = self.head_dim,
+                dtype = self.dtype,
+                layer_mapping = self.layer_mapping,
+                max_new_length = self.max_new_length,
+                static_pattern_start = retroinfer_config["static_pattern_start"],
+                static_pattern_end = retroinfer_config["static_pattern_end"],
+                core = retroinfer_config["core"],
+                n_centroids = retroinfer_config["n_centroids"],
+                n_segment = retroinfer_config["n_segment"],
+                pages_per_cluster = retroinfer_config["pages_per_cluster"],
+                retrieval_budget = retroinfer_config["retrieval_budget"],
+                estimation_budget = retroinfer_config["estimation_budget"],
+                cache_ratio = retroinfer_config["cache_ratio"],
+                buffer_cluster_num = retroinfer_config["buffer_cluster_num"],
+                use_cuda_graph = retroinfer_config["use_cuda_graph"],
+                prefill_bsz = self.prefill_bsz,
+                num_gpus = self.num_gpus,
+                no_offload = retroinfer_config.get("no_offload")
+            )
         else:
             raise ValueError(f"Unsupported attention type: {self.attention_type}")
 
     
     def move(self):
+        for device in set(self.layer_mapping.values()):
+            torch.cuda.synchronize(device)
         torch.cuda.empty_cache()
         if self.attention_type == 'Full_Flash_Attn':
             self.kv_cache.move_gpu()
@@ -355,22 +334,8 @@ class QwenModel(LLM):
                 self.kv_cache.valid_length = self.kv_cache.valid_length_dict[next_device]
         elif self.attention_type == 'RetroInfer':
             if hidden_states.shape[1] == 1:
-                if isinstance(self.kv_cache, retroinfer_cache_gpu):
-                    self.kv_cache.gemm_o = self.kv_cache.gemm_o_dict[next_device]
-                    self.kv_cache.softmax_o = self.kv_cache.softmax_o_dict[next_device]
-                    self.kv_cache.norm = self.kv_cache.norm_dict[next_device]
-                    self.kv_cache.sum = self.kv_cache.sum_dict[next_device]
-                    self.kv_cache.dist = self.kv_cache.dist_dict[next_device]
-                    self.kv_cache.cI = self.kv_cache.cI_dict[next_device]
-                    self.kv_cache.cV = self.kv_cache.cV_dict[next_device]
-                    self.kv_cache.es_centroids = self.kv_cache.es_centroids_dict[next_device]
-                    self.kv_cache.es_value_sum = self.kv_cache.es_value_sum_dict[next_device]
-                    self.kv_cache.es_cluster_size = self.kv_cache.es_cluster_size_dict[next_device]
-                    self.kv_cache.execution_buffer_keys = self.kv_cache.execution_buffer_keys_dict[next_device]
-                    self.kv_cache.execution_buffer_values = self.kv_cache.execution_buffer_values_dict[next_device]
+                if self.kv_cache.n_centroids == 0:
                     self.kv_cache.valid_lengths = self.kv_cache.valid_lengths_dict[next_device]
-                    self.kv_cache.static_len_tensor = self.kv_cache.static_len_tensor_dict[next_device]
-                    self.kv_cache.nprobe_tensor = self.kv_cache.nprobe_tensor_dict[next_device]
                 else:
                     self.kv_cache.cI = self.kv_cache.cI_dict[next_device]
                     self.kv_cache.static_len_tensor = self.kv_cache.static_len_tensor_dict[next_device]
@@ -379,17 +344,14 @@ class QwenModel(LLM):
                         self.kv_cache.attn_out = self.kv_cache.attn_out_dict[next_device]
                     else:
                         self.kv_cache.gemm_o = self.kv_cache.gemm_o_dict[next_device]
-                        self.kv_cache.softmax_o = self.kv_cache.softmax_o_dict[next_device]
                         self.kv_cache.norm = self.kv_cache.norm_dict[next_device]
                         self.kv_cache.sum = self.kv_cache.sum_dict[next_device]
                         self.kv_cache.dist = self.kv_cache.dist_dict[next_device]
                         self.kv_cache.cV = self.kv_cache.cV_dict[next_device]
-                        self.kv_cache.es_centroids = self.kv_cache.es_centroids_dict[next_device]
-                        self.kv_cache.es_value_sum = self.kv_cache.es_value_sum_dict[next_device]
-                        self.kv_cache.es_cluster_size = self.kv_cache.es_cluster_size_dict[next_device]
-                        self.kv_cache.execution_buffer_keys = self.kv_cache.execution_buffer_keys_dict[next_device]
-                        self.kv_cache.execution_buffer_values = self.kv_cache.execution_buffer_values_dict[next_device]
-                        self.kv_cache.valid_lengths = self.kv_cache.valid_lengths_dict[next_device]
+                        self.kv_cache.attention_workspace = self.kv_cache.attention_workspace_dict[next_device]
+                        self.kv_cache.admission_keys = self.kv_cache.admission_keys_dict[next_device]
+                        self.kv_cache.admission_values = self.kv_cache.admission_values_dict[next_device]
+                        self.kv_cache.attn_out = self.kv_cache.attn_out_dict[next_device]
         return hidden_states
 
     

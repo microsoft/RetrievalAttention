@@ -1,7 +1,9 @@
 # adapted from https://github.com/microsoft/MInference/blob/main/minference/modules/minference_forward.py
 import torch
 import math
-from minference import vertical_slash_sparse_attention, block_sparse_attention, streaming_forward
+from minference import block_sparse_attention, streaming_forward
+from vllm._custom_ops import convert_vertical_slash_indexes
+from vllm.vllm_flash_attn import sparse_attn_func
 
 
 last_q = 64
@@ -34,7 +36,21 @@ def minference_prefill_kernel(q, k, v, best_pattern):
         slash_topk = slash
         slash = (q_len - 1) - torch.topk(slash, slash_size, -1).indices
 
-        return vertical_slash_sparse_attention(q, k, v, vertical_topk, slash)
+        # vLLM expects 3D indices: vertical ascending, slash descending.
+        vertical_topk = vertical_topk.squeeze(-2).to(torch.int32).sort(dim=-1).values
+        slash = slash.to(torch.int32).sort(dim=-1, descending=True).values
+        seqlens = torch.full((q.size(0),), q_len, dtype=torch.int32, device=q.device)
+        sparse_indices = convert_vertical_slash_indexes(
+            seqlens, seqlens, vertical_topk, slash, q_len, 64, 64, causal=True
+        )
+        return sparse_attn_func(
+            q.transpose(1, 2).contiguous(),
+            k.transpose(1, 2).contiguous(),
+            v.transpose(1, 2).contiguous(),
+            *sparse_indices,
+            causal=True,
+            return_softmax_lse=False,
+        ).transpose(1, 2).contiguous()
 
     def block_sparse_kernel(q, k, v, vertical_size=None, slash_size=None):
         topk = 100
@@ -51,10 +67,7 @@ def minference_prefill_kernel(q, k, v, best_pattern):
     return fc(q, k, v, vertical_size, slash_size)
 
 
-def prefill_minfer(
-    query_states, key_states, value_states,
-    best_patterns,
-):
+def prefill_minfer(query_states, key_states, value_states, best_patterns):
     """
     query_states: [batch_size, seq_len, num_heads, head_dim]
     key_states: [batch_size, seq_len, num_kv_heads, head_dim]

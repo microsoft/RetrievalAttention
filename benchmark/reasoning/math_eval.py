@@ -143,10 +143,6 @@ def setup(args):
     pad = max([len(data_name) for data_name in data_list])
     print("\t".join(data_name.ljust(pad, " ") for data_name in data_list))
     print("\t".join([f"{result['pass@1']:.1f}".ljust(pad, " ") for result in results]))
-    
-    # print(f"\nAccuracy:")
-    # print("\t".join(data_name.ljust(pad, " ") for data_name in data_list))
-    # print("\t".join([f"{result['avg_acc']:.1f}".ljust(pad, " ") for result in results]))
 
 
 def is_multi_choice(answer):
