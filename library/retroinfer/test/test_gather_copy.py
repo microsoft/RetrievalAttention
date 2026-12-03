@@ -6,13 +6,8 @@ from retroinfer_kernels import reorganize_vectors, select_cluster_pages
 DTYPE = torch.bfloat16
 
 
-def split_integer_sum(a, x):
-    cuts = torch.sort(torch.randint(0, a, (x - 1,), dtype=torch.int32)).values
-    cuts = torch.cat([torch.tensor([0]), cuts, torch.tensor([a])])
-    return cuts[1:] - cuts[:-1]
-
-
 def test_reorganize_vectors():
+    """Verify reorganize_vectors against PyTorch indexing on random cluster partitions."""
     groups = 8
     dst_vector_num = 102790
     n_centroids = 3511
@@ -20,9 +15,12 @@ def test_reorganize_vectors():
     copy_cluster_num = 511
     copy_start = torch.randint(0, n_centroids - copy_cluster_num + 1, (1,), dtype=torch.int32)[0].item()
 
+    # Randomly partition dst_vector_num tokens across n_centroids clusters per group
     cluster_sizes = torch.empty((groups, n_centroids), dtype=torch.int32, device='cuda')
     for i in range(groups):
-        cluster_sizes[i] = split_integer_sum(dst_vector_num, n_centroids).to(dtype=torch.int32, device='cuda')
+        cuts = torch.sort(torch.randint(0, dst_vector_num, (n_centroids - 1,), dtype=torch.int32)).values
+        cuts = torch.cat([torch.tensor([0]), cuts, torch.tensor([dst_vector_num])])
+        cluster_sizes[i] = (cuts[1:] - cuts[:-1]).to(dtype=torch.int32, device='cuda')
 
     cluster_cumsum = torch.cumsum(cluster_sizes, dim=1, dtype=torch.int32)
     assert (cluster_cumsum[:, -1] == dst_vector_num).all(), f"{cluster_cumsum[:, -1]} != {dst_vector_num}"
@@ -77,6 +75,7 @@ def test_reorganize_vectors():
 
 
 def test_reorganize_large_index():
+    """Verify reorganize_vectors on large cluster counts, large cluster sizes, and empty clusters."""
     groups = 2
     dim = 128
     copy_start = 1
@@ -131,6 +130,7 @@ def test_reorganize_large_index():
 
 
 def test_resident_page_selection():
+    """Verify select_cluster_pages under CUDA Graph replay and zero-nprobe edge case."""
     groups = 2
     n_centroids = 6
     nprobe = 2
@@ -161,9 +161,14 @@ def test_resident_page_selection():
 
     for cluster_ids in ([[0, 2], [0, 2]], [[1, 4], [3, 5]], [[0, 3], [1, 4]]):
         select_indices.copy_(torch.tensor(cluster_ids, dtype=torch.int64, device='cuda'))
+        torch.cuda.synchronize()
+        start = time.time()
         graph.replay()
         torch.cuda.synchronize()
+        cuda_time = time.time() - start
 
+        torch.cuda.synchronize()
+        start = time.time()
         for i in range(groups):
             copy_num = 0
             for j in range(nprobe):
@@ -175,6 +180,9 @@ def test_resident_page_selection():
                     page_sizes2[i, copy_num] = min(unit_size, copy_vector_num - k)
                     copy_num += 1
             num_pages2[i] = copy_num
+        torch.cuda.synchronize()
+        torch_time = time.time() - start
+        print(f"select_cluster_pages cuda time: {cuda_time*1000:.3f} ms | torch time: {torch_time*1000:.3f} ms")
 
         assert (num_pages1 == num_pages2).all()
         for i in range(groups):
