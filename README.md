@@ -22,7 +22,7 @@
 2. **GPU-Side CLOCK Cache Management**: moves cache control logic entirely to the GPU via a parallel CLOCK kernel, accelerating cache management by up to 7.3x and enabling full-path CUDA Graph capture.
 3. **Fused Sparse Attention**: unifies exact and estimated attention in a single unified kernel that streams scattered GPU/CPU KV blocks directly into shared memory without intermediate Execution Buffer copies, cutting attention latency by up to 81.7%.
 
-Other optimizations include faster segmented clustering, adaptive KV offloading, dynamic GPU cache sizing, 2MB hugepage-backed pinned memory allocation (7-8x faster) and NUMA-aware memory allocation.
+Other optimizations include faster segmented clustering, adaptive KV offloading, dynamic GPU cache sizing, 2MB hugepage-backed pinned memory allocation (7-8x faster) and NUMA-aware memory allocation. Try RetroInferV2 and supercharge your long-context LLM decoding!
 
 
 ## :zap: Getting Started
@@ -178,9 +178,10 @@ The input parameters of the evaluation script are, in order:
 - `eval start index`: the start index of the evaluation samples;
 - `eval number`: the number of evaluation samples. If set to `-1`, it means evaluating all samples.
 
-Other key parameters of the corresponding python file [`math_eval.py`](./benchmark/reasoning/math_eval.py) are as follow:
+Other key parameters of [`math_eval.py`](./benchmark/reasoning/math_eval.py) are as follow:
 - sampling parameters: `temperature`, `top_p`, `top_k` and `do_sample`. Default to `0.6`, `0.95`, `20`, `True` respectively;
 - num of sampling: `n_sampling`. When this parameter is set to k, the system performs k independent sampling runs and evaluates the corresponding pass@k result.
+
 
 ## :bar_chart: Reproduce Throughput Results
 We provide scripts to reproduce the throughput results reported in the paper. These experiments were conducted on an [Azure virtual machine](https://learn.microsoft.com/en-us/azure/virtual-machines/sizes/gpu-accelerated/ndma100v4-series?tabs=sizebasic) featuring 4 NUMA nodes. Each NUMA node is equipped with 24 CPU cores, 475 GB of CPU memory, and two 80GB A100 GPUs.
