@@ -10,43 +10,51 @@
   <p><em>RetroInfer Architecture.</em></p>
 </div>
 
+
+> [!IMPORTANT]
+> The `main` branch now contains the latest **RetroInferV2**, offering better accuracy and higher decoding speed. If you need the original **V1** implementation, please refer to the `checkpoint-v1` branch.
+
+
+## :fire: News
+
+**[2026/12]** We are excited to release **RetroInferV2**, delivering stronger long-context accuracy and up to 67% higher peak decoding throughput than V1. Key algorithmic and system upgrades include:
+1. **Second-Order Attention Estimation**: augments the Meta Index with diagonal cluster key variance to correct the residual error of V1's first-order estimation.
+2. **GPU-Side CLOCK Cache Management**: moves cache control logic entirely to the GPU via a parallel CLOCK kernel, accelerating cache management by up to 7.3x and enabling full-path CUDA Graph capture.
+3. **Fused Sparse Attention**: unifies exact and estimated attention in a single unified kernel that streams scattered GPU/CPU KV blocks directly into shared memory without intermediate Execution Buffer copies, cutting attention latency by up to 81.7%.
+
+Other optimizations include faster segmented clustering, adaptive KV offloading, dynamic GPU cache sizing, 2MB hugepage-backed pinned memory allocation (7-8x faster) and NUMA-aware memory allocation. Try RetroInferV2 and supercharge your long-context LLM decoding!
+
+
 ## :zap: Getting Started
 
 ### Environment Setup
-The required dependency packages rely on `CUDA 12.4`, you can use the docker image `nvidia/cuda:12.4.1-cudnn-devel-ubuntu22.04` if your system does not have `CUDA 12.4` installed.
+The required dependency packages rely on `CUDA 13.0`, you can use the docker image `nvidia/cuda:13.0.2-cudnn-devel-ubuntu22.04` if your system does not have `CUDA 13.0` installed.
 
-The code was tested with `Python 3.10.16`, we recommend using `conda` to mange your Python environments:
+The code was tested with `Python 3.12`, we recommend using `conda` to manage your Python environments:
 ```bash
 # firstly install miniconda if you don't have it, then create a new conda environment:
-conda create -n retroinfer python=3.10 -y
+conda create -n retroinfer --override-channels -c conda-forge python=3.12 -y
 conda activate retroinfer 
 
 # install conda packages
-conda install -y mkl
-conda install -c conda-forge libstdcxx-ng -y
-
-# may need to downgrade pip to <=25.0 to solve `DEPRECATION warning` when using `pip install .` to install kernels
-python -m pip install pip==25.0
+conda install --override-channels -c conda-forge libstdcxx-ng cmake=3.31 -y
 
 # install python packages
-pip install -r requirements.txt
-pip install flash-attn==2.7.3 --no-build-isolation
-pip install flashinfer-python==0.2.4 -i https://flashinfer.ai/whl/cu124/torch2.5/
-pip install git+https://github.com/Starmys/flash-attention.git@weighted
+python -m pip install -r requirements.txt
+python -m pip install https://github.com/Dao-AILab/flash-attention/releases/download/v2.8.3/flash_attn-2.8.3+cu13torch2.9cxx11abiTRUE-cp312-cp312-linux_x86_64.whl
 ```
 
 ### Install Kernels
 ```bash
 cd library/
-git clone https://github.com/NVIDIA/cutlass.git
-cd retroinfer && pip install . && cd ..
+git clone --depth 1 --branch v3.8.0 https://github.com/NVIDIA/cutlass.git cutlass
+cd retroinfer && python -m pip install . --no-build-isolation --no-deps && cd ..
 
 # If you want to use MInference, install the following package:
-pip install minference==0.1.6.0
+MINFERENCE_FORCE_BUILD=TRUE python -m pip install minference==0.1.6.0 --no-build-isolation --no-binary=minference
 
 # If you want to use XAttention, install the following kernels:
-git clone https://github.com/mit-han-lab/Block-Sparse-Attention.git 
-cd Block-Sparse-Attention && git checkout 0e2478b0a4d9858cf0910f78a8aaf4fba751de69 && export MAX_JOBS=8 && python setup.py install && cd ..
+MAX_JOBS=8 python -m pip install --no-build-isolation git+https://github.com/mit-han-lab/Block-Sparse-Attention.git@0e2478b0a4d9858cf0910f78a8aaf4fba751de69
 
 # go back to root directory
 cd ..
@@ -73,8 +81,8 @@ python -u simple_test.py --data_path <your_json_file_path>
 ```
 
 There are several options you can set to customize the execution:
-- Set `--gpu_only` to run GPU-only version of RetroInfer, which will keep all KV cache on GPU memory. 
-- Set `--use_cuda_graph` to enable CUDA graphs, which can reduce the overhead of kernel launches and improve throughput.
+- Set `--no_offload` to keep all KV cache on GPU memory without offloading (by default, RetroInfer automatically chooses GPU-resident or offloaded mode based on available GPU memory).
+- Set `--use_cuda_graph` to enable CUDA graphs, which can reduce the overhead of kernel launches and improve decoding latency.
 - Set `--do_sample` to enable sampling during generation. 
 - Use `--prefill_method` to specify the prefilling methods, currently support `full` (Full attention, default), `xattn` ([XAttention](https://arxiv.org/pdf/2503.16428)) and `minfer` ([MInference](https://arxiv.org/pdf/2407.02490)).
 
@@ -91,8 +99,8 @@ llm = load_model(model_name, max_seq_len, dtype, device, tokenizer)
 # load RetroInfer config
 attn_config = generate_config(
     model_name, input_seq_len, "RetroInfer", 
-    retrieval_budget, estimation_budget, cache_ratio,
-    use_cuda_graph=False, gpu_only=False
+    retrieval_budget, estimation_budget, cache_ratio=0.5,
+    use_cuda_graph=False, no_offload=None
 )
 
 # generate outputs
@@ -108,6 +116,7 @@ out = llm.generate(
 )
 result = tokenizer.batch_decode(out, skip_special_tokens=True)
 ```
+
 
 ## :dart: Run Benchmark
 
@@ -164,14 +173,15 @@ bash eval.sh deepseek-ai/DeepSeek-R1-Distill-Llama-8B RetroInfer aime24 0 -1
 ```
 The input parameters of the evaluation script are, in order:
 - `model_name_or_path`: support `deepseek-ai/DeepSeek-R1-Distill-Llama-8B` and `deepseek-ai/DeepSeek-R1-Distill-Qwen-7B`;
-- `data_names`: support `aime24` and `gpqa`;
 - `attention type`: `RetroInfer` or `Full_Flash_Attn`;
+- `data_names`: support `aime24` and `gpqa`;
 - `eval start index`: the start index of the evaluation samples;
 - `eval number`: the number of evaluation samples. If set to `-1`, it means evaluating all samples.
 
-Other key parameters of the corresponding python file [`math_eval.py`](./benchmark/reasoning/math_eval.py) are as follow:
+Other key parameters of [`math_eval.py`](./benchmark/reasoning/math_eval.py) are as follow:
 - sampling parameters: `temperature`, `top_p`, `top_k` and `do_sample`. Default to `0.6`, `0.95`, `20`, `True` respectively;
 - num of sampling: `n_sampling`. When this parameter is set to k, the system performs k independent sampling runs and evaluates the corresponding pass@k result.
+
 
 ## :bar_chart: Reproduce Throughput Results
 We provide scripts to reproduce the throughput results reported in the paper. These experiments were conducted on an [Azure virtual machine](https://learn.microsoft.com/en-us/azure/virtual-machines/sizes/gpu-accelerated/ndma100v4-series?tabs=sizebasic) featuring 4 NUMA nodes. Each NUMA node is equipped with 24 CPU cores, 475 GB of CPU memory, and two 80GB A100 GPUs.
@@ -184,6 +194,7 @@ cd throughput_eval
 bash run.sh
 ```
 
+
 ## :clipboard: Add New Sparsity Methods
 This repository provides a flexible inference framework that allows users to easily integrate new sparsity-based attention methods. To add a new sparsity method, you can follow these steps: 
 1. Add your KV cache management logic in `cache_hub/` directory.
@@ -191,6 +202,7 @@ This repository provides a flexible inference framework that allows users to eas
 3. Update [config.py](./config/config.py) to include configuration options for your new method.
 4. Update `init_kv_cache()`, `decode_attention()` and `parameter_move()` functions in [llama.py](./model_hub/llama.py) and [qwen.py](./model_hub/qwen.py) to incorporate your new method.
 5. Now you can try your new sparsity method by specifying it in the `--attn_type` argument when running the scripts.
+
 
 ## :bulb: Reference
 If you find this project helpful, please cite our papers:

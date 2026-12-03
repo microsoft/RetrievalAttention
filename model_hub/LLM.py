@@ -166,7 +166,7 @@ class LLM:
         output_ids = []     # single iteration, multi request
         
         # Prefilling
-        print("Start prefilling ...")
+        print(colored("Start prefilling ...", "blue"))
         torch.cuda.synchronize()
         prefill_start = time.time()
 
@@ -190,7 +190,7 @@ class LLM:
             eos_token = torch.empty((self.batch_size, 1), dtype=token_id_dtype, device=inputs_ids.device).fill_(self.tokenizer.eos_token_id)
         
         # Decoding
-        print("Start decoding ...")
+        print(colored("Start decoding ...", "blue"))
         decode_start = time.time()
 
         for _ in range(self.max_new_length-1):
@@ -203,6 +203,7 @@ class LLM:
                     break
             outputs_ids.append(output_ids)
 
+        torch.cuda.synchronize()
         decode_end = time.time()
         print(colored(
             f"Decoding latency: {round((decode_end - decode_start), 4)} s ({round((decode_end - decode_start) * 1000 / (len(outputs_ids) - 1), 2)} ms/step), "
@@ -251,7 +252,7 @@ class LLM:
             self.prefill_bsz = 1
             self.prefill_method = "full"
 
-        print("Allocate GPU buffers and CPU pin memory ...")
+        print(colored("Initializing KV cache ...", "blue"))
         self.init_kv_cache(valid_start, attn_config)
 
         outputs = self.inference(

@@ -1,16 +1,16 @@
 import math
 import torch
-from retroinfer_kernels import ThreadPool, WaveBufferCPU
-from retroinfer_kernels import gather_copy_and_concat, gather_copy_and_scatter, gather_copy_vectors, batch_gemm_softmax
+from flash_attn import flash_attn_with_kvcache
+from retroinfer_kernels import ThreadPool, WaveBufferGPU, empty_pinned
+from retroinfer_kernels import batch_gemm_softmax, attention_num_splits, fused_sparse_attention, reorganize_vectors, select_cluster_pages
 
 from .cache import KV_Cache
 from .kmeans import segment_k_means
-from weighted_flash_decoding import weighted_flash_decoding
 
 
 class retroinfer_cache(KV_Cache):
     """
-    A class representing the KV Cache of RetroInfer.
+    A class representing the KV Cache of RetroInferV2.
     """
 
     def __init__(
@@ -38,9 +38,9 @@ class retroinfer_cache(KV_Cache):
         use_cuda_graph: bool,
         prefill_bsz: int,
         num_gpus: int,
-        model_size: int
+        no_offload=None
     ) -> None:
-        super().__init__(layer_num, batch_size, max_length, num_key_value_heads, num_heads, head_dim, dtype, layer_mapping, prefill_bsz, num_gpus, model_size)
+        super().__init__(layer_num, batch_size, max_length, num_key_value_heads, num_heads, head_dim, dtype, layer_mapping, prefill_bsz, num_gpus)
         self.device_list = sorted(set(self.layer_mapping.values()), key=lambda x: int(x.split(':')[-1]))
 
         # constant values
@@ -57,62 +57,68 @@ class retroinfer_cache(KV_Cache):
         self.batch_groups = self.batch_size * self.kv_head
 
         self.page_size = 8
+        self.pages_per_cluster = pages_per_cluster
         avg_cluster_size = pages_per_cluster * self.page_size
         self.UPDATE_SEGMENT = 1024   # update segment size
         self.UPDATE_CENTROIDS = max(round(self.UPDATE_SEGMENT/avg_cluster_size) // 8 * 8, 8)  # must be divisible by 8
-        self.UPDATE_NPROBE = max(round(self.UPDATE_CENTROIDS * retrieval_budget), 1)  # update retrieve zone size per segment
-        self.UPDATE_ES = max(round(self.UPDATE_CENTROIDS * estimation_budget), 1)  # update estimation zone size per segment
+        self.UPDATE_NPROBE = min(max(round(self.UPDATE_CENTROIDS * retrieval_budget), 1), self.UPDATE_CENTROIDS)  # retrieval clusters per update segment
+        self.UPDATE_ES = min(max(round(self.UPDATE_CENTROIDS * estimation_budget), 1), self.UPDATE_CENTROIDS - self.UPDATE_NPROBE)  # estimation clusters per update segment
+
+        self.BUILD_SEGMENT = 8192 if self.batch_size < 8 else self.UPDATE_SEGMENT   # min length to build index when prefilling
+        assert self.BUILD_SEGMENT >= self.UPDATE_SEGMENT, "BUILD_SEGMENT should be >= UPDATE_SEGMENT"
+        self.BUILD_CENTROIDS = max(round(self.BUILD_SEGMENT/avg_cluster_size) // 8 * 8, 8)  # must be divisible by 8
+        self.BUILD_NPROBE = min(max(round(self.BUILD_CENTROIDS * retrieval_budget), 1), self.BUILD_CENTROIDS)  # retrieval clusters for the first decode-time build
+        self.BUILD_ES = min(max(round(self.BUILD_CENTROIDS * estimation_budget), 1), self.BUILD_CENTROIDS - self.BUILD_NPROBE)  # estimation clusters for the first decode-time build
 
         # whether to build index when prefilling, update index when decoding
-        self.input_length = self.max_length - max_new_length
+        self.input_length = self.max_length - max_new_length  # prompt length
         actual_gen_len = max_new_length - 1  # exclude the first token generated during prefilling
         assert actual_gen_len >= 0, f"Decoding generation length({actual_gen_len}) should be larger than or equal to 0"
         if self.input_length <= 0:
             raise ValueError(f"input length({self.input_length}) should be larger than 0")
-        elif self.input_length < self.static_pattern_total + self.UPDATE_SEGMENT:
-            # input length is too short, no need to build index during prefilling
+        elif self.input_length < self.static_pattern_total + self.BUILD_SEGMENT:
+            # Input is too short to build the index during prefill.
             self.build_index_when_prefilling = False
-            # update index when decoding, depends on whether input + output length exceed UPDATE_SEGMENT 
-            self.will_update_index = (self.input_length-self.static_pattern_total+actual_gen_len) > self.UPDATE_SEGMENT
-            # set steady zone size, cpu kv cache size and index update parameters
+            # Only trigger index update when input + output exceed BUILD_SEGMENT.
+            self.will_update_index = (self.input_length-self.static_pattern_total+actual_gen_len) > self.BUILD_SEGMENT
+            # update threshold for self.static_pattern_total
+            self.THRESHOLD = self.static_pattern_start + self.static_pattern_end + self.BUILD_SEGMENT
+            # Set the steady zone and list size and index parameters
             if self.will_update_index:
-                self.static_stride = self.static_pattern_total + self.UPDATE_SEGMENT
-                self.list_stride = ((self.input_length-self.static_pattern_total+actual_gen_len-1) // self.UPDATE_SEGMENT) * self.UPDATE_SEGMENT
-                self.n_centroids_new = ((self.input_length-self.static_pattern_total+actual_gen_len-1) // self.UPDATE_SEGMENT) * self.UPDATE_CENTROIDS
-                self.nprobe_new = ((self.input_length-self.static_pattern_total+actual_gen_len-1) // self.UPDATE_SEGMENT) * self.UPDATE_NPROBE
+                remaining = self.input_length + actual_gen_len - self.THRESHOLD
+                n_updates = (remaining - 1) // self.UPDATE_SEGMENT
+                static_stride = self.static_pattern_total + min(remaining, self.UPDATE_SEGMENT)
+                list_stride = self.BUILD_SEGMENT + n_updates * self.UPDATE_SEGMENT
+                self.n_centroids_new = self.BUILD_CENTROIDS + n_updates * self.UPDATE_CENTROIDS
+                self.nprobe_new = self.BUILD_NPROBE + n_updates * self.UPDATE_NPROBE
+                self.es_cluster_num_new = self.BUILD_ES + n_updates * self.UPDATE_ES
             else:
-                # fall back to full attention, all KV stores in steady zone
-                self.static_stride = self.input_length + actual_gen_len
-                self.list_stride = 0
+                # Not update index at all, fall back to full attention.
+                static_stride = self.input_length + actual_gen_len
+                list_stride = 0
                 self.n_centroids_new = 0
                 self.nprobe_new = 0
+                self.es_cluster_num_new = 0
         else:
             self.build_index_when_prefilling = True
-            # update index when decoding, depends on whether output length exceed UPDATE_SEGMENT
+            # Only trigger index update when output exceed UPDATE_SEGMENT
             self.will_update_index = actual_gen_len > self.UPDATE_SEGMENT
-            # set steady zone size, cpu kv cache size and index update parameters
+            # update threshold for self.static_pattern_total
+            self.THRESHOLD = self.static_pattern_start + self.static_pattern_end + self.UPDATE_SEGMENT
+            # Set the steady zone and list size and index parameters
             if self.will_update_index:
-                self.static_stride = self.UPDATE_SEGMENT + self.static_pattern_total
-                self.list_stride = ((actual_gen_len-1) // self.UPDATE_SEGMENT) * self.UPDATE_SEGMENT + self.input_length - self.static_pattern_total
-                self.n_centroids_new = ((actual_gen_len-1) // self.UPDATE_SEGMENT) * self.UPDATE_CENTROIDS
-                self.nprobe_new = ((actual_gen_len-1) // self.UPDATE_SEGMENT) * self.UPDATE_NPROBE
-            else: 
-                self.static_stride = actual_gen_len + self.static_pattern_total
-                self.list_stride = self.input_length - self.static_pattern_total
+                n_updates = (actual_gen_len-1) // self.UPDATE_SEGMENT
+                static_stride = self.UPDATE_SEGMENT + self.static_pattern_total
+                list_stride = self.input_length - self.static_pattern_total + n_updates * self.UPDATE_SEGMENT
+                self.n_centroids_new = n_updates * self.UPDATE_CENTROIDS
+                self.nprobe_new = n_updates * self.UPDATE_NPROBE
+                self.es_cluster_num_new = n_updates * self.UPDATE_ES
+            else:
+                static_stride = actual_gen_len + self.static_pattern_total
+                list_stride = self.input_length - self.static_pattern_total
                 self.n_centroids_new = 0
                 self.nprobe_new = 0
-
-        # steady zone keys & values
-        self.steady_zone_keys = [
-            torch.zeros((self.batch_size, self.kv_head, self.static_stride, self.head_dim), 
-                        dtype=self.dtype, device=self.layer_mapping[str(ldx)]) 
-            for ldx in range(self.layer_num)
-        ]
-        self.steady_zone_values = [
-            torch.zeros((self.batch_size, self.kv_head, self.static_stride, self.head_dim), 
-                        dtype=self.dtype, device=self.layer_mapping[str(ldx)]) 
-            for ldx in range(self.layer_num)
-        ]
+                self.es_cluster_num_new = 0
 
         # index parameters
         self.n_segment = n_segment
@@ -124,10 +130,44 @@ class retroinfer_cache(KV_Cache):
         self.nprobe = min(self.nprobe, self.n_centroids)
         # estimation zone size (count by clusters)
         self.es_cluster_num = min(round(self.n_centroids*estimation_budget), self.n_centroids-self.nprobe)
-        # retrieve zone + estimation zone size
+        # retrieve zone + estimation zone size (count by clusters)
         self.max_compute_cluster_num = self.es_cluster_num + self.nprobe
         assert self.max_compute_cluster_num <= self.n_centroids, \
             f"max_compute_cluster_num({self.max_compute_cluster_num}) should <= n_centroids({self.n_centroids})"
+        # buffer size, used to store retrieval zones, count by pages
+        self.buffer_size = max(buffer_cluster_num, (self.nprobe + self.nprobe_new) * 4) * pages_per_cluster
+        if not self.build_index_when_prefilling and not self.will_update_index:
+            self.buffer_size = 0  # full attention only
+        # Plan splits for fused attention kernel
+        retrieval_rows = min(
+            self.buffer_size * self.page_size,
+            (self.nprobe + self.nprobe_new) * (avg_cluster_size + self.page_size // 2)
+        )
+        est_attn_rows = (static_stride + self.page_size - 1 + retrieval_rows
+                         + self.es_cluster_num + self.es_cluster_num_new)
+        self.attention_splits = {}
+        for device_idx in self.device_list:
+            self.attention_splits[device_idx] = attention_num_splits(self.batch_groups, self.group_size, est_attn_rows, torch.device(device_idx).index)
+
+        # Determine whether to offload KV to CPU and set steady zone and KV list size
+        if self.build_index_when_prefilling:
+            self.no_offload = self.gpu_cache_fits(static_stride + list_stride) if no_offload is None else no_offload
+        elif self.will_update_index:  # do not build index yet, but will update later
+            gpu_list_stride = max(list_stride, self.THRESHOLD) # try to place KV on list before building the index
+            self.no_offload = self.gpu_cache_fits(static_stride + gpu_list_stride) if no_offload is None else no_offload
+            # first place all KV in list and split to steady zone after index built
+            if self.no_offload:
+                list_stride = gpu_list_stride
+            # first place all KV in steady zone on GPU and offload to list after index built
+            else:
+                static_stride = self.THRESHOLD
+        else:
+            self.no_offload = True  # full attention only, keep all KV in steady zone
+        self.static_stride = static_stride
+        self.list_stride = list_stride
+
+        self.sparse_attention_func = self.sparse_attention_gpu if self.no_offload else self.sparse_attention
+        print(f"KV offloading: {not self.no_offload}")
         print(f"Initial n_centroids: {self.n_centroids}, nprobe: {self.nprobe}, es_cluster_num: {self.es_cluster_num}")
 
         # CUDA graphs
@@ -141,97 +181,119 @@ class retroinfer_cache(KV_Cache):
                 print("Input + output length too small, fall back to full attention, so CUDA Graph will be disabled.")
             self.use_cuda_graph = False
         if self.use_cuda_graph:
-            self.topk_cudagraphs = [torch.cuda.CUDAGraph() for _ in range(self.layer_num)]
-            if self.es_cluster_num > 0:
-                self.es_cudagraphs = [torch.cuda.CUDAGraph() for _ in range(self.layer_num)]
-            self.attn_cudagraphs = [torch.cuda.CUDAGraph() for _ in range(self.layer_num)]
-            self.update_cudagraphs = [torch.cuda.CUDAGraph() for _ in range(self.layer_num)]
-
+            self.cudagraphs = [torch.cuda.CUDAGraph() for _ in range(self.layer_num)]
+        
         # calculate the GPU block cache size and compute buffer size (count by pages)
-        cache_cluster_num = round((self.n_centroids + self.n_centroids_new) * cache_ratio) if cache_ratio > 0.0 \
-                            else (self.nprobe + self.nprobe_new) * 3
-        self.cache_size = cache_cluster_num * pages_per_cluster
-        self.buffer_size = max(buffer_cluster_num, (self.nprobe + self.nprobe_new) * 4) * pages_per_cluster
+        if self.no_offload:
+            self.cache_size = 0
+        else:
+            # input cache size
+            input_cache_size = round((self.n_centroids + self.n_centroids_new) * cache_ratio) * pages_per_cluster
+            # max cache size allowed by GPU memory
+            max_cache_size = self.compute_cache_size()
+            # choose the smaller one as the actual cache size
+            self.cache_size = min(input_cache_size, max_cache_size)
+            if max_cache_size < input_cache_size:
+                print(f"GPU memory limited: cache size reduced from {input_cache_size} to {self.cache_size} pages.")
         print(f"Cache pages: {self.cache_size}, Buffer pages: {self.buffer_size}")
 
         # whether to pre-allocate GPU cache and buffer before prefilling
-        self.allocated = self.pre_allocate_decision()
+        # full attention only ｜ HBM is enough to allocate
+        self.allocated = self.list_stride == 0 or self.pre_allocate_decision()
+        print(f"Allocate buffers before prefilling: {self.allocated}")
 
-        # initialize thread pool
-        self.thread_pool = ThreadPool(core)
-        thread_pool_pointer = self.thread_pool.get()
-        # initialize the Wave Buffer
-        self.wave_buffer = [WaveBufferCPU(
-            self.batch_size, self.kv_head, self.head_dim, self.nprobe, self.nprobe_new, self.page_size, 
-            self.n_centroids+self.n_centroids_new, self.buffer_size, self.cache_size, core, thread_pool_pointer)
-            for _ in range(self.layer_num)
+        # steady zone keys & values
+        self.steady_zone_keys = [
+            torch.zeros((self.batch_size, self.kv_head, self.static_stride, self.head_dim),
+                        dtype=self.dtype, device=self.layer_mapping[str(ldx)])
+            for ldx in range(self.layer_num)
+        ]
+        self.steady_zone_values = [
+            torch.zeros((self.batch_size, self.kv_head, self.static_stride, self.head_dim),
+                        dtype=self.dtype, device=self.layer_mapping[str(ldx)])
+            for ldx in range(self.layer_num)
         ]
 
+        # valid seq length for each group, only used in dense attention
+        self.valid_lengths_dict = {}
+        if self.n_centroids == 0:
+            for device_idx in self.device_list:
+                self.valid_lengths_dict[device_idx] = torch.zeros((self.batch_groups), dtype=torch.int32, device=device_idx).contiguous()
+            self.valid_lengths = self.valid_lengths_dict[self.layer_mapping[str(0)]]
+        
+        # initialize thread pool
+        self.thread_pool = None
+        self.wave_buffer = None
+        if not self.no_offload or (self.build_index_when_prefilling and not self.allocated):
+            max_groups = self.batch_groups if self.will_update_index else self.prefill_bsz*self.kv_head
+            core = max(1, min(max_groups, core))
+            self.thread_pool = ThreadPool(core)
+            thread_pool_pointer = self.thread_pool.get()
+            # initialize the Wave Buffer
+            self.wave_buffer = []
+            for ldx in range(self.layer_num):
+                torch.cuda.set_device(self.layer_mapping[str(ldx)])
+                self.wave_buffer.append(
+                    WaveBufferGPU(
+                        self.batch_size, self.kv_head, self.head_dim, self.nprobe, self.nprobe_new,
+                        self.page_size, self.n_centroids+self.n_centroids_new, self.buffer_size,
+                        self.cache_size, core, thread_pool_pointer
+                    )
+                )
+        torch.cuda.set_device(self.layer_mapping[str(0)])
+
+        cache_buffer_size = 0 if self.no_offload else self.buffer_size
         # pin memory for hit cluster indices (unit == page)
         self.hit_unit_idices = [
-            torch.zeros((self.batch_groups, self.buffer_size), dtype=torch.int32, pin_memory=True).contiguous()
-            for _ in range(self.layer_num)
+            torch.zeros((self.batch_groups, cache_buffer_size), dtype=torch.int32,
+                        device=self.layer_mapping[str(ldx)]).contiguous()
+            for ldx in range(self.layer_num)
         ]
         self.hit_unit_sizes = [
-            torch.zeros((self.batch_groups, self.buffer_size), dtype=torch.int32, pin_memory=True).contiguous()
-            for _ in range(self.layer_num)
-        ]
-        self.hit_unit_sizes_cumsum = [
-            torch.zeros((self.batch_groups, self.buffer_size), dtype=torch.int32, pin_memory=True).contiguous()
-            for _ in range(self.layer_num)
+            torch.zeros((self.batch_groups, cache_buffer_size), dtype=torch.int32,
+                        device=self.layer_mapping[str(ldx)]).contiguous()
+            for ldx in range(self.layer_num)
         ]
         self.hit_num_units = [
-            torch.zeros((self.batch_groups), dtype=torch.int32, pin_memory=True).contiguous()
-            for _ in range(self.layer_num)
+            torch.zeros((self.batch_groups), dtype=torch.int32,
+                        device=self.layer_mapping[str(ldx)]).contiguous()
+            for ldx in range(self.layer_num)
         ]
         # pin memory for missing cluster indices (unit == page)
         self.miss_unit_idices = [
-            torch.zeros((self.batch_groups, self.buffer_size), dtype=torch.int32, pin_memory=True).contiguous()
-            for _ in range(self.layer_num)
+            torch.zeros((self.batch_groups, self.buffer_size), dtype=torch.int32,
+                        device=self.layer_mapping[str(ldx)]).contiguous()
+            for ldx in range(self.layer_num)
         ]
         self.miss_unit_sizes = [
-            torch.zeros((self.batch_groups, self.buffer_size), dtype=torch.int32, pin_memory=True).contiguous()
-            for _ in range(self.layer_num)
-        ]
-        self.miss_unit_sizes_cumsum = [
-            torch.zeros((self.batch_groups, self.buffer_size), dtype=torch.int32, pin_memory=True).contiguous()
-            for _ in range(self.layer_num)
+            torch.zeros((self.batch_groups, self.buffer_size), dtype=torch.int32,
+                        device=self.layer_mapping[str(ldx)]).contiguous()
+            for ldx in range(self.layer_num)
         ]
         self.miss_num_units = [
-            torch.zeros((self.batch_groups), dtype=torch.int32, pin_memory=True).contiguous()
-            for _ in range(self.layer_num)
+            torch.zeros((self.batch_groups), dtype=torch.int32,
+                        device=self.layer_mapping[str(ldx)]).contiguous()
+            for ldx in range(self.layer_num)
         ]
         # pin memory for cache update cluster indices (unit == page)
-        self.update_buffer_indices = [
-            torch.zeros((self.batch_groups, self.buffer_size), dtype=torch.int32, pin_memory=True).contiguous()
-            for _ in range(self.layer_num)
-        ]
-        self.update_unit_sizes = [
-            torch.zeros((self.batch_groups, self.buffer_size), dtype=torch.int32, pin_memory=True).contiguous()
-            for _ in range(self.layer_num)
-        ]
         self.update_cache_indices = [
-            torch.zeros((self.batch_groups, self.buffer_size), dtype=torch.int32, pin_memory=True).contiguous()
-            for _ in range(self.layer_num)
+            torch.zeros((self.batch_groups, cache_buffer_size), dtype=torch.int32,
+                        device=self.layer_mapping[str(ldx)]).contiguous()
+            for ldx in range(self.layer_num)
         ]
         self.update_num_units = [
-            torch.zeros((self.batch_groups), dtype=torch.int32, pin_memory=True).contiguous()
-            for _ in range(self.layer_num)
+            torch.zeros((self.batch_groups), dtype=torch.int32,
+                        device=self.layer_mapping[str(ldx)]).contiguous()
+            for ldx in range(self.layer_num)
         ]
-        # store searched TopK cluster IDs
-        self.cluster_ids = torch.empty((self.batch_groups, self.nprobe), dtype=torch.int64, pin_memory=True).contiguous()
 
-        for ldx in range(self.layer_num):
-            self.wave_buffer[ldx].set_indices(
-                self.hit_unit_idices[ldx], self.hit_unit_sizes[ldx], self.hit_unit_sizes_cumsum[ldx], self.hit_num_units[ldx],
-                self.miss_unit_idices[ldx], self.miss_unit_sizes[ldx], self.miss_unit_sizes_cumsum[ldx], self.miss_num_units[ldx],
-                self.update_buffer_indices[ldx], self.update_unit_sizes[ldx], self.update_cache_indices[ldx], self.update_num_units[ldx], 
-                self.cluster_ids
-            )
-
+        self._meta_index_pools = []
         if self.allocated:  # allocate GPU block cache and meta index
             self.cache_keys, self.cache_values = [], []
             self.centroids, self.value_sum, self.centroids_mask, self.cluster_size = [], [], [], []
+            self.cluster_sigma = []  # used for second-order estimation
+            if self.no_offload:
+                self.cluster_size_cumsum = []
             for ldx in range(self.layer_num):
                 self.cache_keys.append(
                     torch.zeros((self.batch_size, self.kv_head, self.cache_size, self.page_size, self.head_dim),
@@ -242,247 +304,464 @@ class retroinfer_cache(KV_Cache):
                                 dtype=self.dtype, device=self.layer_mapping[str(ldx)]).contiguous()
                 )
                 self.centroids.append(
-                    torch.zeros((self.batch_size*self.kv_head, self.n_centroids, self.head_dim), 
+                    torch.zeros((self.batch_groups, self.n_centroids, self.head_dim),
                                 dtype=self.dtype, device=self.layer_mapping[str(ldx)]).contiguous()
                 )
                 self.value_sum.append(
-                    torch.zeros((self.batch_size*self.kv_head, self.n_centroids, self.head_dim), 
+                    torch.zeros((self.batch_groups, self.n_centroids, self.head_dim),
                                 dtype=self.dtype, device=self.layer_mapping[str(ldx)]).contiguous()
                 )
                 self.centroids_mask.append(
-                    torch.zeros((self.batch_size*self.kv_head, self.n_centroids), 
+                    torch.zeros((self.batch_groups, self.n_centroids),
                                 dtype=torch.bool, device=self.layer_mapping[str(ldx)]).contiguous()
                 )
                 self.cluster_size.append(
-                    torch.zeros((self.batch_size*self.kv_head, self.n_centroids),
+                    torch.zeros((self.batch_groups, self.n_centroids),
                                 dtype=self.dtype, device=self.layer_mapping[str(ldx)]).contiguous()
                 )
-            self.cache_stride = self.cache_size
+                self.cluster_sigma.append(
+                    torch.zeros((self.batch_groups, self.n_centroids, self.head_dim),
+                                dtype=self.dtype, device=self.layer_mapping[str(ldx)]).contiguous()
+                )
+                if self.no_offload:
+                    self.cluster_size_cumsum.append(
+                        torch.zeros((self.batch_groups, self.n_centroids+1), dtype=torch.int32,
+                                    device=self.layer_mapping[str(ldx)]).contiguous()
+                    )
             self.allocate_computation_buffer()
         else:  # allocate meta index in CPU, will move to GPU after prefilling
-            self.centroids = [
-                torch.zeros((self.batch_size*self.kv_head, self.n_centroids, self.head_dim), 
-                            dtype=self.dtype, device="cpu").contiguous()
-                for ldx in range(self.layer_num)
-            ]
-            self.value_sum = [
-                torch.zeros((self.batch_size*self.kv_head, self.n_centroids, self.head_dim), 
-                            dtype=self.dtype, device="cpu").contiguous()
-                for ldx in range(self.layer_num)
-            ]
+            self.centroids = [None] * self.layer_num
+            self.value_sum = [None] * self.layer_num
+            self.cluster_sigma = [None] * self.layer_num
+            # each layer's meta index size in bytes
+            layer_meta_bytes = 3 * self.batch_groups * self.n_centroids * self.head_dim * torch.empty((), dtype=self.dtype).element_size()
+            # maximum number of layers that can fit in a single pinned pool without exceeding 128 GiB
+            max_layers_per_pool = max(1, 128 * 1024**3 // max(layer_meta_bytes, 1))
+            # each device allocates its own scoped pinned pool for its layers
+            for device_idx in self.device_list:
+                dev_layers = [ldx for ldx in range(self.layer_num) if self.layer_mapping[str(ldx)] == device_idx]
+                with torch.cuda.device(device_idx):
+                    for start in range(0, len(dev_layers), max_layers_per_pool):
+                        chunk_layers = dev_layers[start:start + max_layers_per_pool]
+                        pool = empty_pinned(
+                            (len(chunk_layers), 3, self.batch_groups, self.n_centroids, self.head_dim),
+                            dtype=self.dtype, portable=False,
+                        )
+                        self._meta_index_pools.append(pool)
+                        for i, ldx in enumerate(chunk_layers):
+                            self.centroids[ldx] = pool[i, 0]
+                            self.value_sum[ldx] = pool[i, 1]
+                            self.cluster_sigma[ldx] = pool[i, 2]
+            
             self.centroids_mask = [
-                torch.zeros((self.batch_size*self.kv_head, self.n_centroids), 
+                torch.zeros((self.batch_groups, self.n_centroids),
                             dtype=torch.bool, device="cpu").contiguous()
-                for ldx in range(self.layer_num)
+                for _ in range(self.layer_num)
             ]
             self.cluster_size = [
-                torch.zeros((self.batch_size*self.kv_head, self.n_centroids),
+                torch.zeros((self.batch_groups, self.n_centroids),
                             dtype=self.dtype, device="cpu").contiguous()
+                for _ in range(self.layer_num)
+            ]
+            if self.no_offload:
+                self.cluster_size_cumsum = [
+                    torch.zeros((self.batch_groups, self.n_centroids+1), dtype=torch.int32, device="cpu").contiguous()
+                    for _ in range(self.layer_num)
+                ]
+
+        # layer-share cpu pin memory, transfer gpu KVs to cpu for segmented clustering, used during prefill phase
+        if self.build_index_when_prefilling and self.wave_buffer is not None:
+            self.offload_keys = empty_pinned(
+                (self.prefill_bsz*self.kv_head, self.input_length-self.static_pattern_total, self.head_dim),
+                dtype=self.dtype
+            )
+            self.offload_values = empty_pinned(
+                (self.prefill_bsz*self.kv_head, self.input_length-self.static_pattern_total, self.head_dim),
+                dtype=self.dtype
+            )
+
+        # layer-share cpu pin memory, offload newly generated KVs to cpu for segmented clustering
+        if self.will_update_index and not self.no_offload:
+            # Already built index during prefill, allocate offload buffers for update if needed
+            if self.build_index_when_prefilling:
+                self.offload_update_keys = empty_pinned((self.batch_groups, self.UPDATE_SEGMENT, self.head_dim), dtype=self.dtype)
+                self.offload_update_values = empty_pinned((self.batch_groups, self.UPDATE_SEGMENT, self.head_dim), dtype=self.dtype)
+            # Require index build during decoding
+            else:
+                self.offload_build_keys = empty_pinned((self.batch_groups, self.BUILD_SEGMENT, self.head_dim), dtype=self.dtype)
+                self.offload_build_values = empty_pinned((self.batch_groups, self.BUILD_SEGMENT, self.head_dim), dtype=self.dtype)
+                # Have at least two index updates
+                if self.input_length + actual_gen_len > self.THRESHOLD + self.UPDATE_SEGMENT:
+                    if self.BUILD_SEGMENT != self.UPDATE_SEGMENT:
+                        self.offload_update_keys = empty_pinned((self.batch_groups, self.UPDATE_SEGMENT, self.head_dim), dtype=self.dtype)
+                        self.offload_update_values = empty_pinned((self.batch_groups, self.UPDATE_SEGMENT, self.head_dim), dtype=self.dtype)
+                    else:
+                        self.offload_update_keys = self.offload_build_keys
+                        self.offload_update_values = self.offload_build_values           
+
+        # allocate memory to store cluster-formatted KV cache
+        self._kv_pools = []
+        if self.no_offload and self.allocated:
+            self.list_keys = [
+                torch.empty((self.batch_size, self.kv_head, self.list_stride, self.head_dim),
+                            dtype=self.dtype, device=self.layer_mapping[str(ldx)]).contiguous()
                 for ldx in range(self.layer_num)
             ]
-
-        # layer-share cpu pin memory, transfer gpu keys & values to cpu for segmented clustering
-        if self.build_index_when_prefilling:
-            self.offload_keys = torch.empty(
-                (self.prefill_bsz*self.kv_head, self.input_length-self.static_pattern_total, self.head_dim), 
-                dtype=self.dtype, pin_memory=True
-            ).contiguous()
-            self.offload_values = torch.empty(
-                (self.prefill_bsz*self.kv_head, self.input_length-self.static_pattern_total, self.head_dim), 
-                dtype=self.dtype, pin_memory=True
-            ).contiguous()
-
-        # layer-share cpu pin memory, offload update keys & values to cpu for segmented clustering
-        if self.will_update_index:
-            self.offload_update_keys = torch.empty(
-                (self.batch_size*self.kv_head, self.UPDATE_SEGMENT, self.head_dim), dtype=self.dtype, pin_memory=True
-            ).contiguous()
-            self.offload_update_values = torch.empty(
-                (self.batch_size*self.kv_head, self.UPDATE_SEGMENT, self.head_dim), dtype=self.dtype, pin_memory=True
-            ).contiguous()
-
-        # allocate cpu pin memory to store organized keys & values
-        self.list_keys, self.list_values = [], []
-        for _ in range(self.layer_num):
-            self.list_keys.append(
-                torch.empty((self.batch_size, self.kv_head, self.list_stride, self.head_dim), 
-                            dtype=self.dtype, pin_memory=True).contiguous()
-            )
-            self.list_values.append(
+            self.list_values = [
                 torch.empty((self.batch_size, self.kv_head, self.list_stride, self.head_dim),
-                            dtype=self.dtype, pin_memory=True).contiguous()
-            )
+                            dtype=self.dtype, device=self.layer_mapping[str(ldx)]).contiguous()
+                for ldx in range(self.layer_num)
+            ]
+        else:
+            # Allocate each GPU's layers in device-scoped hugepage-backed pinned pools capped at <=128 GiB 
+            # per registration while keeping every layer's KV tensor strictly inside one contiguous registration.
+            self.list_keys = [None] * self.layer_num
+            self.list_values = [None] * self.layer_num
+            # each layer's K/V tensor size in bytes
+            layer_kv_bytes = 2 * self.batch_size * self.kv_head * self.list_stride * self.head_dim * torch.empty((), dtype=self.dtype).element_size()
+            # maximum number of layers that can fit in a single pinned pool without exceeding 128 GiB
+            max_layers_per_pool = max(1, 128 * 1024**3 // max(layer_kv_bytes, 1))
+            # each device allocates its own scoped pinned pool for its layers
+            for device_idx in self.device_list:
+                dev_layers = [ldx for ldx in range(self.layer_num) if self.layer_mapping[str(ldx)] == device_idx]
+                with torch.cuda.device(device_idx):
+                    for start in range(0, len(dev_layers), max_layers_per_pool):
+                        chunk_layers = dev_layers[start:start + max_layers_per_pool]
+                        pool = empty_pinned(
+                            (len(chunk_layers), 2, self.batch_size, self.kv_head, self.list_stride, self.head_dim),
+                            dtype=self.dtype,
+                            portable=False,
+                        )
+                        self._kv_pools.append(pool)
+                        for i, ldx in enumerate(chunk_layers):
+                            self.list_keys[ldx] = pool[i, 0]
+                            self.list_values[ldx] = pool[i, 1]
         
         # set keys & values pointers in the wave buffer
-        for ldx in range(self.layer_num):
-            if self.build_index_when_prefilling:
-                self.wave_buffer[ldx].set_kv(self.list_keys[ldx], self.list_values[ldx], self.offload_keys, self.offload_values)
-            elif self.will_update_index:
-                self.wave_buffer[ldx].set_kv(self.list_keys[ldx], self.list_values[ldx], self.offload_update_keys, self.offload_update_values)
-            else:
-                self.placeholder = torch.empty((self.kv_head, 0, self.head_dim), dtype=self.dtype, pin_memory=True)
-                self.wave_buffer[ldx].set_kv(self.list_keys[ldx], self.list_values[ldx], self.placeholder, self.placeholder)
+        if self.wave_buffer is not None:
+            for ldx in range(self.layer_num):
+                if self.build_index_when_prefilling:
+                    self.wave_buffer[ldx].set_kv(self.list_keys[ldx], self.list_values[ldx], self.offload_keys, self.offload_values)
+                elif self.will_update_index:
+                    self.wave_buffer[ldx].set_kv(self.list_keys[ldx], self.list_values[ldx], self.offload_build_keys, self.offload_build_values)
 
-        # create multi-streams and events for async offloading
-        self.copystream = torch.cuda.Stream()
+        # create per-device streams and events for async offloading
+        self.copystreams = {}
         self.mainevents = {}
         self.copyevents = {}
-        for device_idx in self.device_list:
-            with torch.cuda.device(device_idx):
-                self.mainevents[device_idx] = torch.cuda.Event()
-                self.copyevents[device_idx] = torch.cuda.Event()
+        if self.wave_buffer is not None:
+            for device_idx in self.device_list:
+                with torch.cuda.device(device_idx):
+                    self.copystreams[device_idx] = torch.cuda.Stream()
+                    self.mainevents[device_idx] = torch.cuda.Event()
+                    self.copyevents[device_idx] = torch.cuda.Event()
         
         # set decoding attention function
+        self.index_built = False
         self.attn_func = self.dense_attention
+
+
+    # --------------------------------------------------
+    # GPU memory check
+    #---------------------------------------------------
+
+    def gpu_cache_fits(self, kv_stride: int):
+        """Check whether resident KV, index and buffers fit on every GPU."""
+        # Maximum number of centroids, including index updates
+        total_n_centroids = self.n_centroids + self.n_centroids_new
+        # Maximum number of clusters in retrieval and estimation zones, including index updates
+        total_max_compute_cluster = self.max_compute_cluster_num + self.nprobe_new + self.es_cluster_num_new
+
+        # Per-layer resident KV, in bytes.
+        per_layer = self.batch_groups * (
+            kv_stride * self.head_dim * 4  # K + V (fp16/bf16)
+            + total_n_centroids * self.head_dim * 6  # centroids, value_sum, cluster_sigma (fp16/bf16)
+            + total_n_centroids * (1 + 2)  # centroids_mask (bool) + cluster_size (fp16/bf16)
+            + (total_n_centroids + 1) * 4  # int32 prefix sum with a leading zero
+            + self.buffer_size * 8  # source-page offsets and sizes (two int32s per page)
+            + 12  # hit, miss and update page counts (three int32s per group)
+        )
+        # Computation buffers are shared by all layers on each device.
+        for device_idx in self.device_list:
+            per_device = self.batch_groups * (
+                total_n_centroids * (self.group_size * 4 + 2)  # gemm_o (fp32) + dist (fp16/bf16)
+                + total_max_compute_cluster * (8 + 2)  # Top-K cI (int64) + cV (fp16/bf16)
+                + self.group_size * ((total_n_centroids + 255) // 256) * 8  # norm + sum (fp32) per tile
+                + self.attention_splits[device_idx] * self.group_size * (self.head_dim + 4) * 4  # fp32 workspace
+                + self.group_size * self.head_dim * 4  # attn_out + query buffer
+            ) + 4  # shared static_len_tensor (int32)
+
+            n_layers = sum(1 for ldx in range(self.layer_num) if self.layer_mapping[str(ldx)] == device_idx)
+            free_bytes, _ = torch.cuda.mem_get_info(device_idx)
+            # Leave 10% of free memory for temporary allocations and allocator overhead.
+            if per_layer * n_layers + per_device > free_bytes * 0.9:
+                return False
+        return True
     
+    def compute_cache_size(self):
+        """Compute the maximum GPU block cache size (in pages) based on available GPU memory."""
+        dtype_bytes = 2  # fp16/bf16
+        int32_bytes = 4
+        int64_bytes = 8
+
+        # Maximum number of centroids and retrieval+estimation zone clusters, including index updates
+        total_n_centroids = self.n_centroids + self.n_centroids_new
+        total_max_compute_cluster = self.max_compute_cluster_num + self.nprobe_new + self.es_cluster_num_new
+
+        # Per-layer buffers (× n_layers on this device)
+        per_layer = 0
+        # steady zone KVs
+        per_layer += 2 * self.batch_groups * self.static_stride * self.head_dim * dtype_bytes
+        # Meta index: centroids + value_sum + cluster_sigma
+        per_layer += 3 * self.batch_groups * total_n_centroids * self.head_dim * dtype_bytes
+        # centroids_mask (bool, 1 byte each)
+        per_layer += self.batch_groups * total_n_centroids
+        # cluster_size
+        per_layer += self.batch_groups * total_n_centroids * dtype_bytes
+        # hit/miss page IDs and sizes, plus admission destinations
+        per_layer += 5 * self.batch_groups * self.buffer_size * int32_bytes
+        # hit/miss/update num_units: 3 tensors × (batch_groups,) × int32
+        per_layer += 3 * self.batch_groups * int32_bytes
+
+        # Reserve 1.0-ratio for torch/CUDA temporary usage
+        ratio = 0.90
+        # cache_keys + cache_values per layer: 2 × batch_groups × pages × page_size × D × dtype
+        bytes_per_page = 2 * self.batch_groups * self.page_size * self.head_dim * dtype_bytes
+        device_page_limits = []
+        for device_idx in self.device_list:
+            # Per-device shared computation buffers
+            per_device = 0
+            # gemm_o
+            per_device += self.batch_groups * self.group_size * total_n_centroids * 4
+            # norm + sum (float32)
+            norm_dim = (total_n_centroids + 255) // 256
+            per_device += 2 * self.batch_groups * self.group_size * norm_dim * 4
+            # dist
+            per_device += self.batch_groups * total_n_centroids * dtype_bytes
+            # cI (int64) + cV (dtype)
+            per_device += self.batch_groups * total_max_compute_cluster * (int64_bytes + dtype_bytes)
+            # static_len_tensor (int32)
+            per_device += int32_bytes
+            # valid_lengths (int32) for each batch group
+            if self.n_centroids == 0:
+                per_device += self.batch_groups * int32_bytes
+            # attn_out
+            per_device += self.batch_size * self.num_heads * self.head_dim * dtype_bytes
+            # CUDA graph used extra query_buffer
+            if self.use_cuda_graph:
+                per_device += self.batch_groups * self.group_size * self.head_dim * dtype_bytes
+            # attention workspace (float32)
+            per_device += self.batch_groups * self.attention_splits[device_idx] * self.group_size * (self.head_dim + 4) * 4
+            # K/V admission buffer (dtype)
+            per_device += self.buffer_size * bytes_per_page
+
+            n_layers = sum(1 for ldx in range(self.layer_num) if self.layer_mapping[str(ldx)] == device_idx)
+            # Total non-cache memory on this device
+            non_cache = per_layer * n_layers + per_device
+            # Get available GPU memory for this device
+            free_bytes, _ = torch.cuda.mem_get_info(device_idx)
+            # Compute usable memory
+            usable = max(0, int(free_bytes * ratio) - non_cache)
+            
+            # This device needs to maintain n_layers of caches
+            layer_cache_bytes = n_layers * bytes_per_page
+            # Compute the number of cache pages this device can support
+            device_page_limits.append(usable // layer_cache_bytes)
+        # Use the tightest GPU memory limit
+        max_cache_pages = min(device_page_limits)
+        return max_cache_pages
 
     def pre_allocate_decision(self):
         """Decide whether to pre-allocate GPU cache and buffers before prefilling"""
-        # estimate GPU memory consumption for cache and buffers
-        self.esitimate_gpu_memory = 2 * self.layer_num * self.batch_size * self.kv_head * (self.cache_size*self.page_size + self.n_centroids + self.static_stride) * self.head_dim * 2
-        self.esitimate_gpu_memory += 2 * self.batch_size * self.kv_head * (self.buffer_size*self.page_size + self.static_stride) * self.head_dim * 2
-        self.esitimate_gpu_memory += 2 * self.batch_size * self.kv_head * self.es_cluster_num * self.head_dim * 2
-        self.esitimate_gpu_memory += 6 * self.batch_size * self.kv_head * self.group_size * self.n_centroids * 2
-        self.esitimate_gpu_memory /= 1024 * 1024 * 1024
-        # print(f"Estimate GPU memory consumption for cache and buffers: {self.esitimate_gpu_memory:.4f} GB")
-        return self.free_memory > self.esitimate_gpu_memory*1.5
+        # Per-layer bytes for cache and buffers
+        per_layer = self.batch_groups * self.head_dim * (
+            2 * self.cache_size * self.page_size  # GPU block cache K + V
+            + 3 * self.n_centroids  # centroids, value_sum, cluster_sigma
+            + 2 * self.static_stride  # steady-zone K + V
+        ) * 2  # fp16/bf16
+        per_layer += self.batch_groups * 3 * self.n_centroids  # mask (bool) + cluster size (fp16/bf16)
+        if self.no_offload:
+            per_layer += self.batch_groups * (
+                self.list_stride * self.head_dim * 4  # resident list K + V
+                + (self.n_centroids + 1) * 4  # int32 cluster offsets, including the leading zero
+                + self.buffer_size * 8  # source-page offsets and sizes (two int32s)
+                + 12  # hit, miss and update counts (three int32s per group)
+            )
+        else:
+            # five int32s per page and three int32 per group (hit/miss IDs and sizes, update slot).
+            per_layer += self.batch_groups * (self.buffer_size*20 + 12)
+
+        # Computation buffers shared by all layers on one GPU.
+        per_device = self.batch_groups * (
+            self.group_size * self.n_centroids * 4  # gemm_o (fp32)
+            + self.group_size * ((self.n_centroids + 255) // 256) * 8  # norm + sum per tile (fp32)
+            + self.n_centroids * 2  # dist (fp16/bf16)
+            + self.max_compute_cluster_num * 10  # Top-K indices (int64) + values (fp16/bf16)
+        ) + 4  # static_len_tensor (int32)
+        per_device += self.batch_groups * self.group_size * self.head_dim * 2  # attn_out
+        if self.use_cuda_graph:
+            per_device += self.batch_groups * self.group_size * self.head_dim * 2  # query_buffer
+
+        # Check each device independently against its actual free GPU memory.
+        for device_idx in self.device_list:
+            n_layers = sum(1 for ldx in range(self.layer_num) if self.layer_mapping[str(ldx)] == device_idx)
+            device_bytes = (
+                per_layer * n_layers + per_device
+                + self.batch_groups * self.attention_splits[device_idx] * self.group_size * (self.head_dim + 4) * 4  # attention workspace
+                + self.batch_groups * min(self.cache_size, self.buffer_size) * self.page_size * self.head_dim * 4  # admission staging buffer
+            )
+            free_gb = torch.cuda.mem_get_info(device_idx)[0] / 1024 / 1024 / 1024
+            if free_gb - self.prefill_consumption <= (device_bytes / 1024 / 1024 / 1024) * 1.3:
+                return False
+        return True
     
-    
+
+    # --------------------------------------------------
+    # Buffer management
+    #---------------------------------------------------
+
     def allocate_computation_buffer(self):
         """Allocate layer-share buffers, dict for different GPUs"""
-        self.gemm_o_dict, self.softmax_o_dict, self.norm_dict, self.sum_dict, self.dist_dict = {}, {}, {}, {}, {}
+        # no buffer need to allocate if always dense full attention
+        if not self.build_index_when_prefilling and not self.will_update_index:
+            return
+
+        self.gemm_o_dict, self.norm_dict, self.sum_dict, self.dist_dict = {}, {}, {}, {}
         self.cI_dict, self.cV_dict = {}, {}
-        self.es_centroids_dict, self.es_value_sum_dict, self.es_cluster_size_dict= {}, {}, {}
-        self.execution_buffer_keys_dict, self.execution_buffer_values_dict, self.valid_lengths_dict = {}, {}, {}
+        self.attention_workspace_dict = {}
+        self.admission_keys_dict, self.admission_values_dict = {}, {}
         self.static_len_tensor_dict = {}
+        self.attn_out_dict = {}
         if self.use_cuda_graph:
             self.query_buffer_dict = {}
-            self.es_out_dict, self.es_lse_dict = {}, {}
-            self.attn_out_dict = {}
         
         for device_idx in self.device_list:
             # for batch_gemm_softmax kernel
             self.gemm_o_dict[device_idx] = torch.zeros(
-                (self.batch_size, self.kv_head, self.group_size, self.n_centroids), device=device_idx, dtype=self.dtype
-            ).contiguous()
-            self.softmax_o_dict[device_idx] = torch.zeros(
-                (self.batch_size*self.kv_head, self.group_size, self.n_centroids), device=device_idx, dtype=self.dtype
+                (self.batch_groups, self.group_size, self.n_centroids), device=device_idx, dtype=torch.float32
             ).contiguous()
             self.norm_dict[device_idx] = torch.zeros(
-                (self.batch_size*self.kv_head, self.group_size, (self.n_centroids+256-1)//256),
+                (self.batch_groups, self.group_size, (self.n_centroids+256-1)//256),
                 device=device_idx, dtype=torch.float32
             ).contiguous()
             self.sum_dict[device_idx] = torch.zeros(
-                (self.batch_size*self.kv_head, self.group_size, (self.n_centroids+256-1)//256),
+                (self.batch_groups, self.group_size, (self.n_centroids+256-1)//256),
                 device=device_idx, dtype=torch.float32
             ).contiguous()
             self.dist_dict[device_idx] = torch.zeros(
-                (self.batch_size*self.kv_head, self.n_centroids), device=device_idx, dtype=self.dtype
+                (self.batch_groups, self.n_centroids), device=device_idx, dtype=self.dtype
             ).contiguous()
             
             # for topk
-            self.cI_dict[device_idx] = torch.zeros((self.batch_size*self.kv_head, self.max_compute_cluster_num),
+            self.cI_dict[device_idx] = torch.zeros((self.batch_groups, self.max_compute_cluster_num),
                                                     device=device_idx, dtype=torch.int64).contiguous()
-            self.cV_dict[device_idx] = torch.zeros((self.batch_size*self.kv_head, self.max_compute_cluster_num),
+            self.cV_dict[device_idx] = torch.zeros((self.batch_groups, self.max_compute_cluster_num),
                                                     device=device_idx, dtype=self.dtype).contiguous()
             
-            # estimation zone
-            self.es_centroids_dict[device_idx] = torch.zeros(
-                (self.batch_groups, self.es_cluster_num, 1, self.head_dim), dtype=self.dtype, device=device_idx
-            ).contiguous()
-            self.es_value_sum_dict[device_idx] = torch.zeros(
-                (self.batch_groups, self.es_cluster_num, 1, self.head_dim), dtype=self.dtype, device=device_idx
-            ).contiguous()
-            self.es_cluster_size_dict[device_idx] = torch.zeros(
-                (self.batch_groups, 1, 1, self.es_cluster_num), dtype=self.dtype, device=device_idx
-            ).contiguous()
-            
-            # execution buffer
-            self.execution_buffer_keys_dict[device_idx] = torch.zeros(
-                (self.batch_groups, self.buffer_size*self.page_size+self.static_stride, 1, self.head_dim), 
+            # whether need to store admission keys and values
+            admission_pages = 0 if self.attention_splits[device_idx] == 1 and self.group_size <= 8 else min(self.cache_size, self.buffer_size)
+            self.admission_keys_dict[device_idx] = torch.zeros(
+                (self.batch_groups, admission_pages, self.page_size, self.head_dim), 
                 dtype=self.dtype, device=device_idx
             ).contiguous()
-            self.execution_buffer_values_dict[device_idx] = torch.zeros(
-                (self.batch_groups, self.buffer_size*self.page_size+self.static_stride, 1, self.head_dim), 
+            self.admission_values_dict[device_idx] = torch.zeros(
+                (self.batch_groups, admission_pages, self.page_size, self.head_dim), 
                 dtype=self.dtype, device=device_idx
             ).contiguous()
-            self.valid_lengths_dict[device_idx] = torch.zeros(
-                (self.batch_groups), dtype=torch.int32, device=device_idx).contiguous()
-            self.static_len_tensor_dict[device_idx] = torch.tensor(
-                self.static_pattern_total, dtype=torch.int32, device=device_idx)
+            self.attention_workspace_dict[device_idx] = torch.zeros(
+                (self.batch_groups, self.attention_splits[device_idx], self.group_size, self.head_dim+4),
+                dtype=torch.float32, device=device_idx
+            ).contiguous()
+            self.static_len_tensor_dict[device_idx] = torch.tensor(self.static_pattern_total, dtype=torch.int32, device=device_idx)
+            self.attn_out_dict[device_idx] = torch.zeros(
+                (self.batch_size, 1, self.num_heads, self.head_dim), dtype=self.dtype, device=device_idx
+            ).contiguous()
             
             # allocate buffers used when enable CUDA graphs
             if self.use_cuda_graph:
                 self.query_buffer_dict[device_idx] = torch.zeros(
                     (self.batch_groups, 1, self.group_size, self.head_dim), dtype=self.dtype, device=device_idx
                 ).contiguous()
-                if self.es_cluster_num > 0:
-                    self.es_out_dict[device_idx] = torch.zeros(
-                        (self.batch_groups, 1, self.group_size, self.head_dim), dtype=self.dtype, device=device_idx
-                    ).contiguous()
-                    self.es_lse_dict[device_idx] = torch.zeros(
-                        (self.batch_groups, self.group_size, 1), dtype=torch.float32, device=device_idx
-                    ).contiguous()
-                else:
-                    self.es_out_dict[device_idx] = None
-                    self.es_lse_dict[device_idx] = None
-                self.attn_out_dict[device_idx] = torch.zeros(
-                    (self.batch_size, 1, self.num_heads, self.head_dim), dtype=self.dtype, device=device_idx
-                ).contiguous()
-                
-        self.execution_stride = self.buffer_size * self.page_size + self.static_stride
+        
+        if not self.no_offload:
+            for ldx in range(self.layer_num):
+                self.wave_buffer[ldx].set_indices(
+                    self.hit_unit_idices[ldx], self.hit_unit_sizes[ldx], None, self.hit_num_units[ldx],
+                    self.miss_unit_idices[ldx], self.miss_unit_sizes[ldx], None, self.miss_num_units[ldx],
+                    None, None, self.update_cache_indices[ldx], self.update_num_units[ldx],
+                    self.cI_dict[self.layer_mapping[str(ldx)]][..., :self.nprobe]
+                )
 
         # point to the buffer of current layer's device
         self.cI = self.cI_dict[self.layer_mapping[str(0)]]
         self.static_len_tensor = self.static_len_tensor_dict[self.layer_mapping[str(0)]]
+        self.gemm_o = self.gemm_o_dict[self.layer_mapping[str(0)]]
+        self.norm = self.norm_dict[self.layer_mapping[str(0)]]
+        self.sum = self.sum_dict[self.layer_mapping[str(0)]]
+        self.dist = self.dist_dict[self.layer_mapping[str(0)]]
+        self.cV = self.cV_dict[self.layer_mapping[str(0)]]
+        self.attention_workspace = self.attention_workspace_dict[self.layer_mapping[str(0)]]
+        self.admission_keys = self.admission_keys_dict[self.layer_mapping[str(0)]]
+        self.admission_values = self.admission_values_dict[self.layer_mapping[str(0)]]
+        self.attn_out = self.attn_out_dict[self.layer_mapping[str(0)]]
         if self.use_cuda_graph:
             self.query_buffer = self.query_buffer_dict[self.layer_mapping[str(0)]]
-            self.attn_out = self.attn_out_dict[self.layer_mapping[str(0)]]
-        else:
-            self.gemm_o = self.gemm_o_dict[self.layer_mapping[str(0)]]
-            self.softmax_o = self.softmax_o_dict[self.layer_mapping[str(0)]]
-            self.norm = self.norm_dict[self.layer_mapping[str(0)]]
-            self.sum = self.sum_dict[self.layer_mapping[str(0)]]
-            self.dist = self.dist_dict[self.layer_mapping[str(0)]]
-            self.cV = self.cV_dict[self.layer_mapping[str(0)]]
-            self.es_centroids = self.es_centroids_dict[self.layer_mapping[str(0)]]
-            self.es_value_sum = self.es_value_sum_dict[self.layer_mapping[str(0)]]
-            self.es_cluster_size = self.es_cluster_size_dict[self.layer_mapping[str(0)]]
-            self.execution_buffer_keys = self.execution_buffer_keys_dict[self.layer_mapping[str(0)]]
-            self.execution_buffer_values = self.execution_buffer_values_dict[self.layer_mapping[str(0)]]
-            self.valid_lengths = self.valid_lengths_dict[self.layer_mapping[str(0)]]
-
 
     def prepare_cache(self):
         """Ensure GPU cache and buffers are allocated before decoding"""
         if self.build_index_when_prefilling:
             # sync the last batch of the last layer
-            torch.cuda.synchronize()
-            self.wave_buffer[self.layer_num-1].construction_sync()
+            if self.wave_buffer is not None:
+                self.wave_buffer[self.layer_num-1].construction_sync()
+                self.clusters_cpu, self.cluster_size_cpu = None, None
+                self.offload_keys, self.offload_values = None, None
             # clear temp memory
-            self.clusters_cpu, self.cluster_size_cpu = None, None
             self.temp_keys, self.temp_values = None, None
             torch.cuda.empty_cache()
+
+        # clear wave buffer and thread pool if not using offloading
+        if self.no_offload:
+            self.wave_buffer = None
+            self.thread_pool = None
 
         if not self.allocated:  # allocate GPU cache and buffers after prefilling
             self.cache_keys, self.cache_values = [], []
             for ldx in range(self.layer_num):
+                layer_device = self.layer_mapping[str(ldx)]
                 self.cache_keys.append(
                     torch.zeros((self.batch_size, self.kv_head, self.cache_size, self.page_size, self.head_dim),
-                                dtype=self.dtype, device=self.layer_mapping[str(ldx)]).contiguous()
+                                dtype=self.dtype, device=layer_device).contiguous()
                 )
                 self.cache_values.append(
                     torch.zeros((self.batch_size, self.kv_head, self.cache_size, self.page_size, self.head_dim),
-                                dtype=self.dtype, device=self.layer_mapping[str(ldx)]).contiguous()
+                                dtype=self.dtype, device=layer_device).contiguous()
                 )
-                # move meta index to GPU
-                self.centroids[ldx] = self.centroids[ldx].to(self.layer_mapping[str(ldx)]).contiguous()
-                self.value_sum[ldx] = self.value_sum[ldx].to(self.layer_mapping[str(ldx)]).contiguous()
-                self.centroids_mask[ldx] = self.centroids_mask[ldx].to(self.layer_mapping[str(ldx)]).contiguous()
-                self.cluster_size[ldx] = self.cluster_size[ldx].to(self.layer_mapping[str(ldx)]).contiguous()
-            self.cache_stride = self.cache_size
+                # Enqueue all pinned H2D copies first so multi-GPU transfers overlap across devices.
+                if self.no_offload:
+                    self.list_keys[ldx] = self.list_keys[ldx].to(layer_device, non_blocking=True)
+                    self.list_values[ldx] = self.list_values[ldx].to(layer_device, non_blocking=True)
+                self.centroids[ldx] = self.centroids[ldx].to(layer_device, non_blocking=True)
+                self.value_sum[ldx] = self.value_sum[ldx].to(layer_device, non_blocking=True)
+                self.cluster_sigma[ldx] = self.cluster_sigma[ldx].to(layer_device, non_blocking=True)
+            # Then move the remaining meta index to their respective devices
+            for ldx in range(self.layer_num):
+                layer_device = self.layer_mapping[str(ldx)]
+                if self.no_offload:
+                    self.cluster_size_cumsum[ldx] = self.cluster_size_cumsum[ldx].to(layer_device)
+                self.centroids_mask[ldx] = self.centroids_mask[ldx].to(layer_device)
+                self.cluster_size[ldx] = self.cluster_size[ldx].to(layer_device)
+            # Synchronize before releasing pinned pools so async H2D DMA finishes before cudaHostUnregister/munmap.
+            for device_idx in self.device_list:
+                torch.cuda.synchronize(device_idx)
+            self._meta_index_pools = []
+            if self.no_offload:
+                self._kv_pools = []
             self.allocate_computation_buffer()
     
+
+    # --------------------------------------------------
+    # Prefilling
+    #---------------------------------------------------
 
     def prefill_update_kv_cache(self, query_states, key_states, value_states, layer_idx, start_bdx): 
         """
@@ -500,32 +779,35 @@ class retroinfer_cache(KV_Cache):
         # assert group_num == self.kv_head, f"kv_head({self.kv_head}) should equal to group_num({group_num})"
         # assert head_dim == self.head_dim, f"head_dim({head_dim}) should equal to self.head_dim({self.head_dim})"
 
+        # start index for valid sequence in the current batch
         valid_start = self.valid_start_list[start_bdx]
         
         if self.build_index_when_prefilling:
             # sync for the previous layer and batch finish their page organization
-            if layer_idx > 0:
-                self.wave_buffer[layer_idx-1].construction_sync()
-            elif start_bdx > 0: # layer_idx == 0
-                self.wave_buffer[self.layer_num-1].construction_sync()
+            if self.wave_buffer is not None:
+                if layer_idx > 0:
+                    self.wave_buffer[layer_idx-1].construction_sync()
+                elif start_bdx > 0: # layer_idx == 0
+                    self.wave_buffer[self.layer_num-1].construction_sync()
             
             # store in `self` to avoid deleting when async offload to CPU, shape: (bsz*group_num, seq_len, dim)
             self.temp_keys = key_states[:, valid_start+self.static_pattern_start:seq_len-self.static_pattern_end, :, :].transpose(1, 2).reshape(bsz*self.kv_head, -1, self.head_dim).contiguous()
             self.temp_values = value_states[:, valid_start+self.static_pattern_start:seq_len-self.static_pattern_end, :, :].transpose(1, 2).reshape(bsz*self.kv_head, -1, self.head_dim).contiguous()
-            self.mainevents[self.layer_mapping[str(layer_idx)]].record()
-
-            # async offload keys & values to CPU
-            valid_length = seq_len - self.static_pattern_total - valid_start
-            with torch.cuda.stream(self.copystream):
-                self.mainevents[self.layer_mapping[str(layer_idx)]].wait()
-                if valid_length == self.offload_keys.shape[1]:
-                    self.offload_keys[:bsz*self.kv_head, :, :].copy_(self.temp_keys, non_blocking=True)
-                    self.offload_values[:bsz*self.kv_head, :, :].copy_(self.temp_values, non_blocking=True)
-                else:   # loop to preserve pinned for fast copy
-                    for i in range(bsz*self.kv_head):
-                        self.offload_keys[i, :valid_length, :].copy_(self.temp_keys[i], non_blocking=True)
-                        self.offload_values[i, :valid_length, :].copy_(self.temp_values[i], non_blocking=True)
-                self.copyevents[self.layer_mapping[str(layer_idx)]].record()
+            if self.wave_buffer is not None:
+                self.mainevents[self.layer_mapping[str(layer_idx)]].record()
+                # async offload keys & values to CPU
+                valid_length = seq_len - self.static_pattern_total - valid_start
+                layer_device = self.layer_mapping[str(layer_idx)]
+                with torch.cuda.stream(self.copystreams[layer_device]):
+                    self.mainevents[layer_device].wait()
+                    if valid_length == self.offload_keys.shape[1]:
+                        self.offload_keys[:bsz*self.kv_head, :, :].copy_(self.temp_keys, non_blocking=True)
+                        self.offload_values[:bsz*self.kv_head, :, :].copy_(self.temp_values, non_blocking=True)
+                    else:   # loop to preserve pinned for fast copy
+                        for i in range(bsz*self.kv_head):
+                            self.offload_keys[i, :valid_length, :].copy_(self.temp_keys[i], non_blocking=True)
+                            self.offload_values[i, :valid_length, :].copy_(self.temp_values[i], non_blocking=True)
+                    self.copyevents[layer_device].record()
             
             # copy steady zone KV
             end_bdx = start_bdx + bsz
@@ -542,38 +824,57 @@ class retroinfer_cache(KV_Cache):
             mean_key = torch.mean(self.temp_keys, dim=1, keepdim=True)
 
             # segmented clustering
-            _centroids, _value_sum, _clusters, _cluster_size = segment_k_means(
+            _centroids, _value_sum, _clusters, _cluster_size, sigma_squareds = segment_k_means(
                 key=self.temp_keys-mean_key,    # centering to 0
                 value=self.temp_values,
                 num_centroids=self.n_centroids,
                 num_segments=self.n_segment,
+                compute_sigma=True,
             )
-            # assert _centroids.shape[-2] == _value_sum.shape[-2] == _cluster_size.shape[-1] == _clusters.shape[-2] == self.n_centroids
+            _centroids += mean_key
+            # assert _centroids.shape[-2] == _value_sum.shape[-2] == _cluster_size.shape[-1] == _clusters.shape[-2] == sigma_squareds.shape[-2] == self.n_centroids
 
             # copy meta index
-            self.centroids[layer_idx][start_bdx*self.kv_head:end_bdx*self.kv_head, :, :].copy_(_centroids + mean_key)         # (bsz*group_num, n_centroids, dim)
-            self.value_sum[layer_idx][start_bdx*self.kv_head:end_bdx*self.kv_head, :, :].copy_(_value_sum)                    # (bsz*group_num, n_centroids, dim)
-            self.centroids_mask[layer_idx][start_bdx*self.kv_head:end_bdx*self.kv_head, :].copy_(_cluster_size == 0)          # (bsz*group_num, n_centroids)
+            self.centroids[layer_idx][start_bdx*self.kv_head:end_bdx*self.kv_head, :, :].copy_(_centroids)  # (bsz*group_num, n_centroids, dim)
+            self.value_sum[layer_idx][start_bdx*self.kv_head:end_bdx*self.kv_head, :, :].copy_(_value_sum)  # (bsz*group_num, n_centroids, dim)
+            self.centroids_mask[layer_idx][start_bdx*self.kv_head:end_bdx*self.kv_head, :].copy_(_cluster_size == 0)  # (bsz*group_num, n_centroids)
             self.cluster_size[layer_idx][start_bdx*self.kv_head:end_bdx*self.kv_head, :].copy_(_cluster_size.to(self.dtype))  # (bsz*group_num, n_centroids)
-
-            # cluster results will be used to organize the offload KV cache
-            self.cluster_size_cpu = _cluster_size.cpu().contiguous()    # (bsz*group_num, n_centroids)
-            self.clusters_cpu = _clusters.cpu().contiguous()            # (bsz*group_num, n_centroids, max_cluster_size)
-        else:   # do not build index during prefilling
+            self.cluster_sigma[layer_idx][start_bdx*self.kv_head:end_bdx*self.kv_head, :, :].copy_(sigma_squareds)  # (bsz*group_num, n_centroids, dim)
+            if self.no_offload:
+                self.cluster_size_cumsum[layer_idx][start_bdx*self.kv_head:end_bdx*self.kv_head, 1:].copy_(
+                    _cluster_size.cumsum(dim=-1, dtype=torch.int32)
+                )
+            
+            if self.wave_buffer is not None:  # prepare cluster info for CPU organize
+                self.cluster_size_cpu = _cluster_size.cpu().contiguous()  # (bsz*group_num, n_centroids)
+                self.clusters_cpu = _clusters.cpu().contiguous()          # (bsz*group_num, n_centroids, max_cluster_size)
+            else:  # GPU organize
+                reorganize_vectors(
+                    self.temp_keys, self.list_keys[layer_idx][start_bdx:end_bdx],
+                    self.temp_values, self.list_values[layer_idx][start_bdx:end_bdx],
+                    _clusters, self.cluster_size_cumsum[layer_idx][start_bdx*self.kv_head:end_bdx*self.kv_head],
+                    bsz*self.kv_head, 1
+                )
+        else:   # do not build index during prefilling, KV are all on GPU
             assert valid_start == 0, f"Requests in the same batch should have the same length."
             end_bdx = start_bdx + bsz
-            # copy input KV to steady zone
-            self.steady_zone_keys[layer_idx][start_bdx:end_bdx, :, :seq_len, :].copy_(key_states.transpose(1, 2))
-            self.steady_zone_values[layer_idx][start_bdx:end_bdx, :, :seq_len, :].copy_(value_states.transpose(1, 2))
+            # Copy and append KV to GPU buffer
+            if self.no_offload and self.will_update_index:
+                keys, values = self.list_keys[layer_idx], self.list_values[layer_idx]
+            else:
+                keys, values = self.steady_zone_keys[layer_idx], self.steady_zone_values[layer_idx]
+            keys[start_bdx:end_bdx, :, :seq_len, :].copy_(key_states.transpose(1, 2))
+            values[start_bdx:end_bdx, :, :seq_len, :].copy_(value_states.transpose(1, 2))
             
         if (layer_idx == self.layer_num - 1) and (start_bdx + bsz == self.batch_size):
             self.context += seq_len
 
             if self.build_index_when_prefilling:
+                self.index_built = True
                 if self.use_cuda_graph:
                     self.attn_func = self.sparse_attention_with_cudagraph
                 else:
-                    self.attn_func = self.sparse_attention
+                    self.attn_func = self.sparse_attention_func
             else:
                 self.static_pattern_total = seq_len
 
@@ -581,7 +882,7 @@ class retroinfer_cache(KV_Cache):
 
     def sync(self, layer_idx, start_bdx):  
         """Wait async offloading on copystream -> organize KV on wave buffer"""
-        if self.build_index_when_prefilling:
+        if self.build_index_when_prefilling and self.wave_buffer is not None:
             # wait for offload finish
             self.copyevents[self.layer_mapping[str(layer_idx)]].synchronize()
             # async organize kv
@@ -593,78 +894,125 @@ class retroinfer_cache(KV_Cache):
 
 
     def _update_kv_cache(self):
-        """Update KV cache when generate tokens exceed UPDATE_SEGMENT"""
-        self.nprobe += self.UPDATE_NPROBE
-        self.cluster_ids = torch.empty((self.batch_groups, self.nprobe), dtype=torch.int64, pin_memory=True).contiguous()
+        """Update KV cache when length exceed THRESHOLD"""
+        if self.index_built:
+            segment_size = self.UPDATE_SEGMENT
+            new_n_centroids = self.UPDATE_CENTROIDS
+            self.nprobe += self.UPDATE_NPROBE
+            next_compute_count = self.max_compute_cluster_num + self.UPDATE_NPROBE + self.UPDATE_ES
+            if not self.no_offload:
+                offload_keys, offload_values = self.offload_update_keys, self.offload_update_values
+        else:
+            segment_size = self.BUILD_SEGMENT
+            new_n_centroids = self.BUILD_CENTROIDS
+            self.nprobe += self.BUILD_NPROBE
+            next_compute_count = self.max_compute_cluster_num + self.BUILD_NPROBE + self.BUILD_ES
+            if not self.no_offload:
+                offload_keys, offload_values = self.offload_build_keys, self.offload_build_values
+
+        # Allocate TopK buffers
+        for device_idx in self.device_list:
+            self.cI_dict[device_idx] = torch.zeros(
+                (self.batch_groups, next_compute_count), device=device_idx, dtype=torch.int64
+            ).contiguous()
+            self.cV_dict[device_idx] = torch.zeros(
+                (self.batch_groups, next_compute_count), device=device_idx, dtype=self.dtype
+            ).contiguous()
 
         for ldx in range(self.layer_num):
-            torch.cuda.set_device(self.layer_mapping[str(ldx)])
-            # extract update segment, shape: (batch_size*kv_head, UPDATE_SEGMENT, head_dim)
-            update_keys = self.steady_zone_keys[ldx][:, :, self.static_pattern_start:self.static_pattern_total-self.static_pattern_end, :].clone().reshape(self.batch_groups, self.UPDATE_SEGMENT, self.head_dim).contiguous()
-            update_values = self.steady_zone_values[ldx][:, :, self.static_pattern_start:self.static_pattern_total-self.static_pattern_end, :].clone().reshape(self.batch_groups, self.UPDATE_SEGMENT, self.head_dim).contiguous()
-            self.mainevents[self.layer_mapping[str(ldx)]].record()
+            layer_device = self.layer_mapping[str(ldx)]
+            torch.cuda.set_device(layer_device)
+            
+            # build first index and all KV in GPU
+            if not self.index_built and self.no_offload:
+                keys, values = self.list_keys[ldx], self.list_values[ldx]
+                # move sink window into the steady zone
+                self.steady_zone_keys[ldx][:, :, :self.static_pattern_start, :] = keys[:, :, :self.static_pattern_start, :]
+                self.steady_zone_values[ldx][:, :, :self.static_pattern_start, :] = values[:, :, :self.static_pattern_start, :]
+            else:
+                keys, values = self.steady_zone_keys[ldx], self.steady_zone_values[ldx]
+            
+            # Extract update segment from the steady zone, (batch_groups, segment_size, head_dim)
+            update_keys = keys[:, :, self.static_pattern_start:self.static_pattern_total-self.static_pattern_end, :].clone().reshape(self.batch_groups, segment_size, self.head_dim).contiguous()
+            update_values = values[:, :, self.static_pattern_start:self.static_pattern_total-self.static_pattern_end, :].clone().reshape(self.batch_groups, segment_size, self.head_dim).contiguous()
+            
+            if not self.no_offload:
+                self.mainevents[layer_device].record()
 
             # move local window
             self.steady_zone_keys[ldx][:, :, self.static_pattern_start:self.static_pattern_start+self.static_pattern_end, :] = \
-                self.steady_zone_keys[ldx][:, :, self.static_pattern_total-self.static_pattern_end:self.static_pattern_total, :]
+                keys[:, :, self.static_pattern_total-self.static_pattern_end:self.static_pattern_total, :]
             self.steady_zone_values[ldx][:, :, self.static_pattern_start:self.static_pattern_start+self.static_pattern_end, :] = \
-                self.steady_zone_values[ldx][:, :, self.static_pattern_total-self.static_pattern_end:self.static_pattern_total, :]
+                values[:, :, self.static_pattern_total-self.static_pattern_end:self.static_pattern_total, :]
 
             # async offload
-            with torch.cuda.stream(self.copystream):
-                self.mainevents[self.layer_mapping[str(ldx)]].wait()
-                self.offload_update_keys.copy_(update_keys, non_blocking=True)
-                self.offload_update_values.copy_(update_values, non_blocking=True)
-                self.copyevents[self.layer_mapping[str(ldx)]].record()
+            if not self.no_offload:
+                with torch.cuda.stream(self.copystreams[layer_device]):
+                    self.mainevents[layer_device].wait()
+                    offload_keys.copy_(update_keys, non_blocking=True)
+                    offload_values.copy_(update_values, non_blocking=True)
+                    self.copyevents[layer_device].record()
             
-            # compute key mean, shape (batch_size*kv_head, 1, head_dim)
+            # compute key mean, shape (batch_groups, 1, head_dim)
             mean_key = torch.mean(update_keys, dim=1, keepdim=True)
             
-            # segmented k-means
-            _centroids, _value_sum, _clusters, _cluster_size = segment_k_means(
-                key=update_keys-mean_key,   # centering to 0, (batch_size*kv_head, UPDATE_SEGMENT, dim)
-                value=update_values,        # (batch_size*kv_head, UPDATE_SEGMENT, dim)
-                num_centroids=self.UPDATE_CENTROIDS,
+            # segmented clustering
+            _centroids, _value_sum, _clusters, _cluster_size, sigma_squareds = segment_k_means(
+                key=update_keys-mean_key,   # centering to 0, (batch_groups, segment_size, head_dim)
+                value=update_values,        # (batch_groups, segment_size, head_dim)
+                num_centroids=new_n_centroids,
                 num_segments=1,
+                compute_sigma=True,
             )
             _centroids += mean_key
-            # assert _centroids.shape[-2] == _value_sum.shape[-2] == _cluster_size.shape[-1] == _clusters.shape[-2] == self.UPDATE_CENTROIDS
+            # assert _centroids.shape[-2] == _value_sum.shape[-2] == _cluster_size.shape[-1] == _clusters.shape[-2] == sigma_squareds.shape[-2] == new_n_centroids
 
             # append to meta index
-            self.centroids[ldx] = torch.cat((self.centroids[ldx], _centroids), dim=1)  # (batch_size*kv_head, new_n_centroids, dim)
-            self.value_sum[ldx] = torch.cat((self.value_sum[ldx], _value_sum), dim=1)  # (batch_size*kv_head, new_n_centroids, dim)
-            self.centroids_mask[ldx] = torch.cat((self.centroids_mask[ldx], _cluster_size == 0), dim=1) # (batch_size*kv_head, new_n_centroids)
-            self.cluster_size[ldx] = torch.cat((self.cluster_size[ldx], _cluster_size.to(self.dtype)), dim=1) # (batch_size*kv_head, new_n_centroids)
-            # assert self.centroids[ldx].shape[-2] == self.value_sum[ldx].shape[-2] == self.centroids_mask[ldx].shape[-1] == self.cluster_size[ldx].shape[-1] == self.n_centroids + self.UPDATE_CENTROIDS
+            self.centroids[ldx] = torch.cat((self.centroids[ldx], _centroids), dim=1)  # (batch_groups, new_n_centroids, dim)
+            self.value_sum[ldx] = torch.cat((self.value_sum[ldx], _value_sum), dim=1)  # (batch_groups, new_n_centroids, dim)
+            self.centroids_mask[ldx] = torch.cat((self.centroids_mask[ldx], _cluster_size == 0), dim=1) # (batch_groups, new_n_centroids)
+            self.cluster_size[ldx] = torch.cat((self.cluster_size[ldx], _cluster_size.to(self.dtype)), dim=1) # (batch_groups, new_n_centroids)
+            self.cluster_sigma[ldx] = torch.cat((self.cluster_sigma[ldx], sigma_squareds), dim=1) # (batch_groups, new_n_centroids, dim)
+            # assert self.centroids[ldx].shape[-2] == self.value_sum[ldx].shape[-2] == self.centroids_mask[ldx].shape[-1] == self.cluster_size[ldx].shape[-1] == self.cluster_sigma[ldx].shape[-2] == self.n_centroids + new_n_centroids
 
-            # update wave buffer
-            self.copyevents[self.layer_mapping[str(ldx)]].synchronize()
-            self.wave_buffer[ldx].update_kv(
-                self.offload_update_keys,           # (batch_size*kv_head, UPDATE_SEGMENT, dim)
-                self.offload_update_values,         # (batch_size*kv_head, UPDATE_SEGMENT, dim)
-                _clusters.cpu().contiguous(),       # (batch_size*kv_head, UPDATE_CENTROIDS, max_cluster_size)
-                _cluster_size.cpu().contiguous(),   # (batch_size*kv_head, UPDATE_CENTROIDS)
-                self.cluster_ids                    # (batch_size*kv_head, new_nprobe)
-            )
+            if self.no_offload:
+                prefix = torch.cat((self.cluster_size_cumsum[ldx][:, -1:], _cluster_size), dim=-1).cumsum(dim=-1, dtype=torch.int32)
+                reorganize_vectors(update_keys, self.list_keys[ldx], update_values, self.list_values[ldx],
+                                   _clusters, prefix, self.batch_groups, 1)
+                self.cluster_size_cumsum[ldx] = torch.cat((self.cluster_size_cumsum[ldx], prefix[:, 1:]), dim=-1)
+            else:
+                # update wave buffer
+                self.copyevents[layer_device].synchronize()
+                self.wave_buffer[ldx].update_kv(
+                    offload_keys,                       # (batch_groups, segment_size, head_dim)
+                    offload_values,                     # (batch_groups, segment_size, head_dim)
+                    _clusters.cpu().contiguous(),       # (batch_groups, new_n_centroids, max_cluster_size)
+                    _cluster_size.cpu().contiguous(),   # (batch_groups, new_n_centroids)
+                    self.cI_dict[layer_device][..., :self.nprobe]  # (batch_groups, new_nprobe)
+                )
         
         # reset current device (layer 0)
         torch.cuda.set_device(self.layer_mapping[str(0)])
-        # switch to sparse attention, and update index will disable cudagraph
+        # Index growth resizes the Top-K and clustering buffers, so a captured graph cannot be reused.
         assert not self.use_cuda_graph, "CUDA Graph does not support index updating."
-        self.attn_func = self.sparse_attention
-        
-        # update n_centroids, es_cluster_num
-        self.n_centroids += self.UPDATE_CENTROIDS
-        self.es_cluster_num += self.UPDATE_ES
-        self.max_compute_cluster_num += (self.UPDATE_NPROBE + self.UPDATE_ES)
+        if not self.index_built:
+            if not self.no_offload: # clear offload build buffers
+                self.offload_build_keys, self.offload_build_values = None, None
+            self.n_centroids += self.BUILD_CENTROIDS
+            self.es_cluster_num += self.BUILD_ES
+            # Switch from dense to sparse
+            self.index_built = True
+            self.THRESHOLD = self.static_pattern_start + self.static_pattern_end + self.UPDATE_SEGMENT
+            self.attn_func = self.sparse_attention_func
+        else:
+            self.n_centroids += self.UPDATE_CENTROIDS
+            self.es_cluster_num += self.UPDATE_ES
+        self.max_compute_cluster_num = next_compute_count
         
         # re-allocate layer-share buffers
         for device_idx in self.device_list:
             self.gemm_o_dict[device_idx] = torch.zeros(
-                (self.batch_size, self.kv_head, self.group_size, self.n_centroids), device=device_idx, dtype=self.dtype
-            ).contiguous()
-            self.softmax_o_dict[device_idx] = torch.zeros(
-                (self.batch_groups, self.group_size, self.n_centroids), device=device_idx, dtype=self.dtype
+                (self.batch_groups, self.group_size, self.n_centroids), device=device_idx, dtype=torch.float32
             ).contiguous()
             self.norm_dict[device_idx] = torch.zeros(
                 (self.batch_groups, self.group_size, (self.n_centroids+256-1)//256), 
@@ -677,35 +1025,21 @@ class retroinfer_cache(KV_Cache):
             self.dist_dict[device_idx] = torch.zeros(
                 (self.batch_groups, self.n_centroids), device=device_idx, dtype=self.dtype
             ).contiguous()
-            self.cI_dict[device_idx] = torch.zeros(
-                (self.batch_groups, self.max_compute_cluster_num), device=device_idx, dtype=torch.int64
-            ).contiguous()
-            self.cV_dict[device_idx] = torch.zeros(
-                (self.batch_groups, self.max_compute_cluster_num), device=device_idx, dtype=self.dtype
-            ).contiguous()
-            self.es_centroids_dict[device_idx] = torch.zeros(
-                (self.batch_groups, self.es_cluster_num, 1, self.head_dim), dtype=self.dtype, device=device_idx
-            ).contiguous()
-            self.es_value_sum_dict[device_idx] = torch.zeros(
-                (self.batch_groups, self.es_cluster_num, 1, self.head_dim), dtype=self.dtype, device=device_idx
-            ).contiguous()
-            self.es_cluster_size_dict[device_idx] = torch.zeros(
-                (self.batch_groups, 1, 1, self.es_cluster_num), dtype=self.dtype, device=device_idx
-            ).contiguous()
         
         # set pointers to current device (layer 0)
         self.gemm_o = self.gemm_o_dict[self.layer_mapping[str(0)]]
-        self.softmax_o = self.softmax_o_dict[self.layer_mapping[str(0)]]
         self.norm = self.norm_dict[self.layer_mapping[str(0)]]
         self.sum = self.sum_dict[self.layer_mapping[str(0)]]
         self.dist = self.dist_dict[self.layer_mapping[str(0)]]
         self.cI = self.cI_dict[self.layer_mapping[str(0)]]
         self.cV = self.cV_dict[self.layer_mapping[str(0)]]
-        self.es_centroids = self.es_centroids_dict[self.layer_mapping[str(0)]]
-        self.es_value_sum = self.es_value_sum_dict[self.layer_mapping[str(0)]]
-        self.es_cluster_size = self.es_cluster_size_dict[self.layer_mapping[str(0)]]
+        self.static_len_tensor = self.static_len_tensor_dict[self.layer_mapping[str(0)]]
+        self.attention_workspace = self.attention_workspace_dict[self.layer_mapping[str(0)]]
+        self.admission_keys = self.admission_keys_dict[self.layer_mapping[str(0)]]
+        self.admission_values = self.admission_values_dict[self.layer_mapping[str(0)]]
+        self.attn_out = self.attn_out_dict[self.layer_mapping[str(0)]]
         
-        # reset static pattern length
+        # reset static zone length
         self.static_pattern_total = self.static_pattern_start + self.static_pattern_end
 
         print(f"nprobe: {self.nprobe}, es_cluster_num: {self.es_cluster_num}, max_compute_cluster_num: {self.max_compute_cluster_num}, n_centroids: {self.n_centroids}")
@@ -717,13 +1051,17 @@ class retroinfer_cache(KV_Cache):
         value_states,       # (bsz, seq_len(=1), group_num, dim)
         layer_idx
     ):
-        # index update when generate tokens exceed UPDATE_SEGMENT
-        if self.static_pattern_total == self.static_pattern_start + self.static_pattern_end + self.UPDATE_SEGMENT:
+        # Build or update the index before appending past the current segment.
+        if self.will_update_index and self.static_pattern_total == self.THRESHOLD:
             self._update_kv_cache()
 
-        # append newly generated token to the steady zone
-        self.steady_zone_keys[layer_idx][:, :, self.static_pattern_total, :] = key_states[:, 0, :, :]
-        self.steady_zone_values[layer_idx][:, :, self.static_pattern_total, :] = value_states[:, 0, :, :]
+        # Append to the steady zone buffer
+        if self.no_offload and self.will_update_index and not self.index_built:
+            keys, values = self.list_keys[layer_idx], self.list_values[layer_idx]
+        else:
+            keys, values = self.steady_zone_keys[layer_idx], self.steady_zone_values[layer_idx]
+        keys[:, :, self.static_pattern_total, :] = key_states[:, 0, :, :]
+        values[:, :, self.static_pattern_total, :] = value_states[:, 0, :, :]
 
         if layer_idx == self.layer_num - 1:
             self.context += 1
@@ -732,101 +1070,111 @@ class retroinfer_cache(KV_Cache):
         return None, None   # not use the return value
 
 
+    # --------------------------------------------------
+    # Decoding attention
+    #---------------------------------------------------
+
     def dense_attention(self, queries, layer_idx, static_len):
         """
         Full Attention
         Args:
             queries: query vector, shape: (batch_size, 1, head_num, dim), gpu torch tensor
             layer_idx: layer index
-            static_len: valid length of steady zone
+            static_len: valid length of the dense KV prefix
         """
-        attn_out = weighted_flash_decoding(
+        self.valid_lengths.fill_(static_len)
+        if self.no_offload and self.will_update_index:
+            keys, values = self.list_keys[layer_idx], self.list_values[layer_idx]
+        else:
+            keys, values = self.steady_zone_keys[layer_idx], self.steady_zone_values[layer_idx]
+        attn_out = flash_attn_with_kvcache(
                 queries.view(self.batch_groups, 1, self.group_size, self.head_dim), 
-                self.steady_zone_keys[layer_idx].view(self.batch_groups, -1, 1, self.head_dim),
-                self.steady_zone_values[layer_idx].view(self.batch_groups, -1, 1, self.head_dim),
-                previous_out=None, previous_lse=None,
-                cache_seqlens=static_len,
-                return_softmax_lse=False
+                keys.view(self.batch_groups, -1, 1, self.head_dim),
+                values.view(self.batch_groups, -1, 1, self.head_dim),
+                cache_seqlens=self.valid_lengths
             )
         return attn_out.view(self.batch_size, 1, self.num_heads, self.head_dim)
-
-    
+  
     def sparse_attention(self, queries, layer_idx, static_len):
         """
-        Sparse Attention
+        Sparse Attention (offloading version)
         Args:
             queries: query vector, shape: (batch_size, 1, head_num, dim), gpu torch tensor
             layer_idx: layer index
             static_len: valid length of steady zone
         """
-        self.static_len_tensor.fill_(static_len)
+        if static_len is not None: # for cudagraph capture use
+            self.static_len_tensor.fill_(static_len)
+        q = queries.view(self.batch_groups, 1, self.group_size, self.head_dim)
 
-        # Softmax(QC^T) -> [batch_size*group_num, group_size, n_centroids]
-        batch_gemm_softmax(queries, self.centroids[layer_idx], self.gemm_o, self.norm, self.sum, self.softmax_o,
-                           self.batch_groups, self.group_size, self.n_centroids, self.head_dim, self.RSQRT_DIM, 0)
-        torch.sum(self.softmax_o, dim=1, out=self.dist)  # Merge groups -> [batch_size*group_num, n_centroids]
-        self.dist.masked_fill_(self.centroids_mask[layer_idx], self.DTYPE_MIN)  # mask empty clusters
-        torch.topk(self.dist, self.max_compute_cluster_num, dim=-1, largest=True, sorted=True, out=(self.cV, self.cI))
-        self.cluster_ids.copy_(self.cI[..., :self.nprobe])  # copy the topk cluster ids to the CPU pin memory
-
-        # estimation zone attention computation
-        if self.es_cluster_num > 0:
-            gather_copy_vectors(
-                self.centroids[layer_idx], self.es_centroids, 
-                self.value_sum[layer_idx], self.es_value_sum, 
-                self.cluster_size[layer_idx], self.es_cluster_size,
-                self.cI, self.batch_groups, self.n_centroids, self.es_cluster_num, 
-                self.max_compute_cluster_num, self.nprobe, self.es_cluster_num
-            )
-            
-            es_out, es_lse = weighted_flash_decoding(
-                                queries.view(self.batch_groups, 1, self.group_size, self.head_dim), 
-                                self.es_centroids,       # [batch_size*group_num, es_cluster_num, 1, dim]
-                                self.es_value_sum,       # [batch_size*group_num, es_cluster_num, 1, dim]
-                                self.es_cluster_size,    # [batch_size*group_num, 1, 1, es_cluster_num]
-                                previous_out=None, previous_lse=None,
-                                return_softmax_lse=True
-                            )
-        else:
-            es_out, es_lse = None, None
+        # 1. Softmax(QC^T) -> [batch_groups, group_size, n_centroids]
+        # 2. Merge groups -> [batch_groups, n_centroids]
+        # 3. Mask empty clusters
+        batch_gemm_softmax(q, self.centroids[layer_idx], self.gemm_o, self.norm, self.sum,
+                           self.dist, self.centroids_mask[layer_idx],
+                           self.batch_groups, self.group_size, self.n_centroids, self.head_dim,
+                           self.RSQRT_DIM, self.DTYPE_MIN)  
+        torch.topk(self.dist, self.max_compute_cluster_num, dim=-1, largest=True, sorted=True, 
+                   out=(self.cV, self.cI))
         
         # access cache and submit cache update jobs to thread pool
         self.wave_buffer[layer_idx].batch_access()
 
-        # assemble the execution buffer
-        gather_copy_and_concat(
-            self.steady_zone_keys[layer_idx], self.list_keys[layer_idx], self.cache_keys[layer_idx], self.execution_buffer_keys, 
-            self.steady_zone_values[layer_idx], self.list_values[layer_idx], self.cache_values[layer_idx], self.execution_buffer_values,
-            self.miss_unit_idices[layer_idx], self.miss_unit_sizes[layer_idx], self.miss_unit_sizes_cumsum[layer_idx], self.miss_num_units[layer_idx],
-            self.hit_unit_idices[layer_idx], self.hit_unit_sizes[layer_idx], self.hit_unit_sizes_cumsum[layer_idx], self.hit_num_units[layer_idx],
-            self.valid_lengths, self.batch_groups, self.static_stride, self.list_stride, self.cache_stride, self.execution_stride, 
-            self.buffer_size, self.static_len_tensor
+        # fused sparse attention computation
+        fused_sparse_attention(
+            q, self.steady_zone_keys[layer_idx], self.steady_zone_values[layer_idx],
+            self.list_keys[layer_idx], self.list_values[layer_idx],
+            self.cache_keys[layer_idx], self.cache_values[layer_idx],
+            self.gemm_o, self.value_sum[layer_idx], self.cluster_size[layer_idx], self.cluster_sigma[layer_idx], 
+            self.cI, self.nprobe,
+            self.hit_unit_idices[layer_idx], self.hit_unit_sizes[layer_idx], self.hit_num_units[layer_idx],
+            self.miss_unit_idices[layer_idx], self.miss_unit_sizes[layer_idx], self.miss_num_units[layer_idx],
+            self.update_cache_indices[layer_idx], self.update_num_units[layer_idx],
+            self.static_len_tensor, self.admission_keys, self.admission_values, self.attention_workspace, self.attn_out
         )
+        return self.attn_out
 
-        # attention for retrieve zone and steady zone, merge the estimation zone results at the same time
-        attn_out = weighted_flash_decoding(
-            queries.view(self.batch_groups, 1, self.group_size, self.head_dim), 
-            self.execution_buffer_keys,    # (batch_size*group_num, execution_stride, 1, dim)
-            self.execution_buffer_values,  # (batch_size*group_num, execution_stride, 1, dim)
-            previous_out=es_out,
-            previous_lse=es_lse,
-            cache_seqlens=self.valid_lengths,  # valid lengths of retrieve zone + steady zone for each group
-            return_softmax_lse=False
-        )
+    def sparse_attention_gpu(self, queries, layer_idx, static_len):
+        """
+        Sparse Attention (fully-GPU version)
+        Args:
+            queries: query vector, shape: (batch_size, 1, head_num, dim), gpu torch tensor
+            layer_idx: layer index
+            static_len: valid length of steady zone
+        """
+        if static_len is not None: # for cudagraph capture use
+            self.static_len_tensor.fill_(static_len)
+        q = queries.view(self.batch_groups, 1, self.group_size, self.head_dim)
 
-        # admit pages from execution buffer to GPU block cache
-        self.wave_buffer[layer_idx].sync()  # wait for update LRU finish
-        gather_copy_and_scatter(
-            self.execution_buffer_keys, self.cache_keys[layer_idx], 
-            self.execution_buffer_values, self.cache_values[layer_idx],
-            self.update_buffer_indices[layer_idx], self.update_unit_sizes[layer_idx], 
-            self.update_cache_indices[layer_idx], self.update_num_units[layer_idx], 
-            self.batch_groups, self.execution_stride, self.cache_stride,
-            self.buffer_size, self.static_len_tensor
+        # 1. Softmax(QC^T) -> [batch_groups, group_size, n_centroids]
+        # 2. Merge groups -> [batch_groups, n_centroids]
+        # 3. Mask empty clusters
+        batch_gemm_softmax(q, self.centroids[layer_idx], self.gemm_o, self.norm, self.sum,
+                           self.dist, self.centroids_mask[layer_idx],
+                           self.batch_groups, self.group_size, self.n_centroids, self.head_dim,
+                           self.RSQRT_DIM, self.DTYPE_MIN)
+        torch.topk(self.dist, self.max_compute_cluster_num, dim=-1, largest=True, sorted=True, 
+                   out=(self.cV, self.cI))
+        
+        # Transfer selected cluster IDs to page IDs
+        select_cluster_pages(
+            self.cI, self.cluster_size_cumsum[layer_idx], self.nprobe,
+            self.miss_unit_idices[layer_idx], self.miss_unit_sizes[layer_idx], self.miss_num_units[layer_idx]
         )
         
-        return attn_out.view(self.batch_size, 1, self.num_heads, self.head_dim)
-
+        # fused sparse attention computation
+        fused_sparse_attention(
+            q, self.steady_zone_keys[layer_idx], self.steady_zone_values[layer_idx],
+            self.list_keys[layer_idx], self.list_values[layer_idx],
+            self.cache_keys[layer_idx], self.cache_values[layer_idx],
+            self.gemm_o, self.value_sum[layer_idx], self.cluster_size[layer_idx], self.cluster_sigma[layer_idx], 
+            self.cI, self.nprobe,
+            self.hit_unit_idices[layer_idx], self.hit_unit_sizes[layer_idx], self.hit_num_units[layer_idx],
+            self.miss_unit_idices[layer_idx], self.miss_unit_sizes[layer_idx], self.miss_num_units[layer_idx],
+            self.update_cache_indices[layer_idx], self.update_num_units[layer_idx],
+            self.static_len_tensor, self.admission_keys, self.admission_values, self.attention_workspace, self.attn_out
+        )
+        return self.attn_out
 
     def sparse_attention_with_cudagraph(self, queries, layer_idx, static_len):
         """
@@ -838,117 +1186,49 @@ class retroinfer_cache(KV_Cache):
         """
         self.static_len_tensor.fill_(static_len)
         self.query_buffer.copy_(queries.view(self.batch_groups, 1, self.group_size, self.head_dim), non_blocking=True)
-        
-        # get topk clusters
-        self.topk_cudagraphs[layer_idx].replay()
-        self.cluster_ids.copy_(self.cI[..., :self.nprobe])  # GPU -> CPU pin memory
-
-        # estimation zone attention computation
-        if self.es_cluster_num > 0:
-            self.es_cudagraphs[layer_idx].replay()
-        
-        # access cache and submit cache update jobs to thread pool
-        self.wave_buffer[layer_idx].batch_access()
-
-        # compute attention for retrieve zone and steady zone, merge estimation zone results
-        self.attn_cudagraphs[layer_idx].replay()
-
-        self.wave_buffer[layer_idx].sync()  # wait for update LRU finish
-        # admit pages from execution buffer to GPU cache
-        self.update_cudagraphs[layer_idx].replay()
-
+        self.cudagraphs[layer_idx].replay()
         return self.attn_out
     
-
     def capture_cuda_graph(self):
-        """Capture CUDA Graph"""
+        """Capture a single CUDA Graph per layer covering the entire sparse attention pipeline."""
         if not self.use_cuda_graph:
             return
         
-        print("Capture CUDA graph ...")
+        print("Capture CUDA graphs")
         for layer_idx in range(self.layer_num):
-            with torch.cuda.device(self.layer_mapping[str(layer_idx)]):
-                capture_stream = torch.cuda.Stream(device=self.layer_mapping[str(layer_idx)])
+            device = self.layer_mapping[str(layer_idx)]
 
-                # TopK search CUDA graph
+            with torch.cuda.device(device):
+                # Set the current device's tensors for CUDA graph capture
+                self.gemm_o = self.gemm_o_dict[device]
+                self.norm = self.norm_dict[device]
+                self.sum = self.sum_dict[device]
+                self.dist = self.dist_dict[device]
+                self.cI = self.cI_dict[device]
+                self.cV = self.cV_dict[device]
+                self.static_len_tensor = self.static_len_tensor_dict[device]
+                self.attention_workspace = self.attention_workspace_dict[device]
+                self.admission_keys = self.admission_keys_dict[device]
+                self.admission_values = self.admission_values_dict[device]
+                self.attn_out = self.attn_out_dict[device]
+                
+                capture_stream = torch.cuda.Stream(device=device)
                 torch.cuda.synchronize()
-                with torch.cuda.graph(self.topk_cudagraphs[layer_idx], stream=capture_stream):
-                    batch_gemm_softmax(
-                        self.query_buffer_dict[self.layer_mapping[str(layer_idx)]], 
-                        self.centroids[layer_idx], 
-                        self.gemm_o_dict[self.layer_mapping[str(layer_idx)]], 
-                        self.norm_dict[self.layer_mapping[str(layer_idx)]], 
-                        self.sum_dict[self.layer_mapping[str(layer_idx)]], 
-                        self.softmax_o_dict[self.layer_mapping[str(layer_idx)]],
-                        self.batch_groups, self.group_size, self.n_centroids, self.head_dim, 
-                        self.RSQRT_DIM, 0
-                    )
-                    torch.sum(self.softmax_o_dict[self.layer_mapping[str(layer_idx)]], dim=1, 
-                              out=self.dist_dict[self.layer_mapping[str(layer_idx)]])
-                    self.dist_dict[self.layer_mapping[str(layer_idx)]].masked_fill_(self.centroids_mask[layer_idx], self.DTYPE_MIN)
-                    torch.topk(self.dist_dict[self.layer_mapping[str(layer_idx)]], self.max_compute_cluster_num, 
-                               dim=-1, largest=True, sorted=True, 
-                               out=(self.cV_dict[self.layer_mapping[str(layer_idx)]], self.cI_dict[self.layer_mapping[str(layer_idx)]]))
 
-                # Estimation zone CUDA graph
-                if self.es_cluster_num > 0:
-                    torch.cuda.synchronize()
-                    with torch.cuda.graph(self.es_cudagraphs[layer_idx], stream=capture_stream):
-                        gather_copy_vectors(
-                            self.centroids[layer_idx], self.es_centroids_dict[self.layer_mapping[str(layer_idx)]], 
-                            self.value_sum[layer_idx], self.es_value_sum_dict[self.layer_mapping[str(layer_idx)]], 
-                            self.cluster_size[layer_idx], self.es_cluster_size_dict[self.layer_mapping[str(layer_idx)]],
-                            self.cI_dict[self.layer_mapping[str(layer_idx)]], 
-                            self.batch_groups, self.n_centroids, self.es_cluster_num, 
-                            self.max_compute_cluster_num, self.nprobe, self.es_cluster_num
-                        )
-                        # TODO: add output API in this kernel
-                        es_out, es_lse = weighted_flash_decoding(
-                                            self.query_buffer_dict[self.layer_mapping[str(layer_idx)]], 
-                                            self.es_centroids_dict[self.layer_mapping[str(layer_idx)]],
-                                            self.es_value_sum_dict[self.layer_mapping[str(layer_idx)]],
-                                            self.es_cluster_size_dict[self.layer_mapping[str(layer_idx)]],
-                                            previous_out=None, previous_lse=None,
-                                            return_softmax_lse=True
-                                        )
-                        self.es_out_dict[self.layer_mapping[str(layer_idx)]].copy_(es_out, non_blocking=True)
-                        self.es_lse_dict[self.layer_mapping[str(layer_idx)]].copy_(es_lse, non_blocking=True)
-
-                # Retrieval and Steady zone CUDA graph
-                torch.cuda.synchronize()
-                with torch.cuda.graph(self.attn_cudagraphs[layer_idx], stream=capture_stream):
-                    gather_copy_and_concat(
-                        self.steady_zone_keys[layer_idx], self.list_keys[layer_idx], self.cache_keys[layer_idx], 
-                        self.execution_buffer_keys_dict[self.layer_mapping[str(layer_idx)]], 
-                        self.steady_zone_values[layer_idx], self.list_values[layer_idx], self.cache_values[layer_idx], 
-                        self.execution_buffer_values_dict[self.layer_mapping[str(layer_idx)]],
-                        self.miss_unit_idices[layer_idx], self.miss_unit_sizes[layer_idx], self.miss_unit_sizes_cumsum[layer_idx], self.miss_num_units[layer_idx],
-                        self.hit_unit_idices[layer_idx], self.hit_unit_sizes[layer_idx], self.hit_unit_sizes_cumsum[layer_idx], self.hit_num_units[layer_idx],
-                        self.valid_lengths_dict[self.layer_mapping[str(layer_idx)]], self.batch_groups, self.static_stride, self.list_stride, self.cache_stride,
-                        self.execution_stride, self.buffer_size, self.static_len_tensor_dict[self.layer_mapping[str(layer_idx)]]
-                    )
-                    # TODO: add output API in this kernel
-                    attn_out = weighted_flash_decoding(
-                                    self.query_buffer_dict[self.layer_mapping[str(layer_idx)]], 
-                                    self.execution_buffer_keys_dict[self.layer_mapping[str(layer_idx)]],
-                                    self.execution_buffer_values_dict[self.layer_mapping[str(layer_idx)]],
-                                    previous_out=self.es_out_dict[self.layer_mapping[str(layer_idx)]],
-                                    previous_lse=self.es_lse_dict[self.layer_mapping[str(layer_idx)]],
-                                    cache_seqlens=self.valid_lengths_dict[self.layer_mapping[str(layer_idx)]],
-                                    return_softmax_lse=False
-                                )
-                    self.attn_out_dict[self.layer_mapping[str(layer_idx)]].copy_(attn_out.view(self.batch_size, 1, self.num_heads, self.head_dim), non_blocking=True)
-                        
-                # Cache update CUDA graph
-                torch.cuda.synchronize()
-                with torch.cuda.graph(self.update_cudagraphs[layer_idx], stream=capture_stream):
-                    gather_copy_and_scatter(
-                        self.execution_buffer_keys_dict[self.layer_mapping[str(layer_idx)]], self.cache_keys[layer_idx], 
-                        self.execution_buffer_values_dict[self.layer_mapping[str(layer_idx)]], self.cache_values[layer_idx],
-                        self.update_buffer_indices[layer_idx], self.update_unit_sizes[layer_idx], 
-                        self.update_cache_indices[layer_idx], self.update_num_units[layer_idx], 
-                        self.batch_groups, self.execution_stride, self.cache_stride, self.buffer_size, 
-                        self.static_len_tensor_dict[self.layer_mapping[str(layer_idx)]]
-                    )
+                with torch.cuda.graph(self.cudagraphs[layer_idx], stream=capture_stream):
+                    self.sparse_attention_func(self.query_buffer_dict[device], layer_idx, None)
                 
                 torch.cuda.synchronize()
+
+        # reset to the first device after capturing CUDA graphs
+        self.gemm_o = self.gemm_o_dict[self.layer_mapping[str(0)]]
+        self.norm = self.norm_dict[self.layer_mapping[str(0)]]
+        self.sum = self.sum_dict[self.layer_mapping[str(0)]]
+        self.dist = self.dist_dict[self.layer_mapping[str(0)]]
+        self.cI = self.cI_dict[self.layer_mapping[str(0)]]
+        self.cV = self.cV_dict[self.layer_mapping[str(0)]]
+        self.static_len_tensor = self.static_len_tensor_dict[self.layer_mapping[str(0)]]
+        self.attention_workspace = self.attention_workspace_dict[self.layer_mapping[str(0)]]
+        self.admission_keys = self.admission_keys_dict[self.layer_mapping[str(0)]]
+        self.admission_values = self.admission_values_dict[self.layer_mapping[str(0)]]
+        self.attn_out = self.attn_out_dict[self.layer_mapping[str(0)]]

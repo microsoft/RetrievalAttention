@@ -1,25 +1,30 @@
 import os
 from setuptools import setup
-from torch.utils.cpp_extension import CUDAExtension, CppExtension, BuildExtension
+from torch.utils.cpp_extension import CUDAExtension, BuildExtension
 
 src_dir = "retroinfer_kernels/src"
-cutlass_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), f"../cutlass")
+cutlass_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../cutlass")
 
 ext_modules = [
-    CppExtension(
-        'retroinfer_kernels.WaveBuffer',
-        sources=[f'{src_dir}/wave_buffer_cpu.cpp'],
-        include_dirs=['/usr/local/cuda-12/include'],
-        library_dirs=['/usr/local/lib'],
-        extra_compile_args=['-O3', '-fopenmp'],
-        extra_link_args=['-fopenmp'],
-        language='c++'
+    CUDAExtension(
+        'retroinfer_kernels.Attention',
+        sources=[f'{src_dir}/attention.cu'],
+        extra_compile_args={'cxx': ['-O3', '-std=c++17'],
+                            'nvcc': ['-O3', '-std=c++17']},
+    ),
+    CUDAExtension(
+        'retroinfer_kernels.WaveBufferGPU',
+        sources=[f'{src_dir}/wave_buffer_gpu.cu'],
+        include_dirs=[f'{src_dir}'],
+        extra_compile_args={'cxx': ['-O3', '-std=c++17'],
+                            'nvcc': ['-O3', '-std=c++17', '--expt-relaxed-constexpr']},
+        extra_link_args=['-lcuda', '-lcudart'],
     ),
     CUDAExtension(
         'retroinfer_kernels.Copy',
         sources=[f'{src_dir}/gather_copy.cu'],
-        extra_compile_args={'cxx': ['-O3', '-std=c++17'], 
-                          'nvcc': ['-O3', '-std=c++17', '--expt-relaxed-constexpr']},
+        extra_compile_args={'cxx': ['-O3', '-std=c++17'],
+                            'nvcc': ['-O3', '-std=c++17', '--expt-relaxed-constexpr']},
         extra_link_args=['-lcuda', '-lcudart'],
     ),
     CUDAExtension(
@@ -30,8 +35,8 @@ ext_modules = [
             f"{cutlass_dir}/examples/common",
             f"{cutlass_dir}/tools/util/include"
         ],
-        extra_compile_args={'cxx': ['-O3', '-std=c++17'], 
-                          'nvcc': ['-O3', '-std=c++17', '--expt-relaxed-constexpr']},
+        extra_compile_args={'cxx': ['-O3', '-std=c++17'],
+                            'nvcc': ['-O3', '-std=c++17', '--expt-relaxed-constexpr']},
         extra_link_args=['-lcuda', '-lcudart'],
     ),
 ]

@@ -1,14 +1,16 @@
+source "$(dirname "$0")/run.sh"
 export CUDA_VISIBLE_DEVICES=0
+NUMA_CMD=$(get_numa_cmd)
 mkdir -p different_tasks_logs
 
 
 ################################ Full Attention ################################
 # fwe
-for bsz in 1 4
+for bsz in 1 2 4
 do
     for round in 1 2
     do
-        numactl --cpunodebind=0 --membind=0 python -u test.py \
+        $NUMA_CMD python -u test.py \
             --model_name gradientai/Llama-3-8B-Instruct-Gradient-1048k \
             --attn_type Full_Flash_Attn \
             --task_name fwe \
@@ -17,11 +19,11 @@ do
 done
 
 # vt
-for bsz in 1 4
+for bsz in 1 2 4
 do
     for round in 1 2
     do
-        numactl --cpunodebind=0 --membind=0 python -u test.py \
+        $NUMA_CMD python -u test.py \
             --model_name gradientai/Llama-3-8B-Instruct-Gradient-1048k \
             --attn_type Full_Flash_Attn \
             --task_name vt \
@@ -30,11 +32,11 @@ do
 done
 
 # qa1
-for bsz in 1 4
+for bsz in 1 2 4
 do
     for round in 1 2
     do
-        numactl --cpunodebind=0 --membind=0 python -u test.py \
+        $NUMA_CMD python -u test.py \
             --model_name gradientai/Llama-3-8B-Instruct-Gradient-1048k \
             --attn_type Full_Flash_Attn \
             --task_name qa1 \
@@ -45,11 +47,11 @@ done
 
 ################################ RetroInfer ################################
 # fwe
-for bsz in 1
+for bsz in 1 2 4 8 16 24
 do
-    for round in 1
+    for round in 1 2
     do
-        numactl --cpunodebind=0 --membind=0 python -u test.py \
+        $NUMA_CMD python -u test.py \
             --model_name gradientai/Llama-3-8B-Instruct-Gradient-1048k \
             --attn_type RetroInfer \
             --use_cuda_graph \
@@ -58,11 +60,11 @@ do
     done
 done
 
-for bsz in 32
+for bsz in 27
 do
-    for round in 1 2
+    for round in 1
     do
-        numactl --cpunodebind=0 --membind=0,1 python -u test.py \
+        $NUMA_CMD python -u test.py \
             --model_name gradientai/Llama-3-8B-Instruct-Gradient-1048k \
             --attn_type RetroInfer \
             --use_cuda_graph \
@@ -72,11 +74,11 @@ do
 done
 
 # vt
-for bsz in 1
+for bsz in 1 2 4 8 16 20
 do
-    for round in 1
+    for round in 1 2
     do
-        numactl --cpunodebind=0 --membind=0 python -u test.py \
+        $NUMA_CMD python -u test.py \
             --model_name gradientai/Llama-3-8B-Instruct-Gradient-1048k \
             --attn_type RetroInfer \
             --use_cuda_graph \
@@ -85,11 +87,11 @@ do
     done
 done
 
-for bsz in 32
+for bsz in 24
 do
-    for round in 1 2
+    for round in 1
     do
-        numactl --cpunodebind=0 --membind=0,1 python -u test.py \
+        $NUMA_CMD python -u test.py \
             --model_name gradientai/Llama-3-8B-Instruct-Gradient-1048k \
             --attn_type RetroInfer \
             --use_cuda_graph \
@@ -99,24 +101,11 @@ do
 done
 
 # qa1
-for bsz in 1
-do
-    for round in 1
-    do
-        numactl --cpunodebind=0 --membind=0 python -u test.py \
-            --model_name gradientai/Llama-3-8B-Instruct-Gradient-1048k \
-            --attn_type RetroInfer \
-            --use_cuda_graph \
-            --task_name qa1 \
-            --batch_size $bsz > different_tasks_logs/retroinfer_qa1_bsz${bsz}_${round}.log 2>&1
-    done
-done
-
-for bsz in 32
+for bsz in 1 2 4 8 16 27
 do
     for round in 1 2
     do
-        numactl --cpunodebind=0 --membind=0,1 python -u test.py \
+        $NUMA_CMD python -u test.py \
             --model_name gradientai/Llama-3-8B-Instruct-Gradient-1048k \
             --attn_type RetroInfer \
             --use_cuda_graph \

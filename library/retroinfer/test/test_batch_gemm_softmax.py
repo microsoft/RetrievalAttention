@@ -1,56 +1,98 @@
-import torch
 import math
+import torch
 from retroinfer_kernels import batch_gemm_softmax
-import time
 
-DTYPE = torch.bfloat16
+DTYPES = (torch.bfloat16, torch.float16)
+B, G, GS, NC, D = 15, 7, 3, 8200, 128  # NC must be a multiple of 8
 
-
-def torch_batch_gemm_softmax(A, B):
-    """
-    A: query vector, shape: (batch_size*group_num, group_size, dim), gpu torch tensor
-    B: centroids vector, shape: (batch_size*group_num, n_clusters, dim), gpu torch tensor
-    """
-    # [batch_size*group_num, group_size, n_centroids]
-    dist = torch.bmm(A, B.transpose(1, 2))  # [batch_size*group_num, group_size, n_centroids]
-    dist = dist / math.sqrt(A.size(-1))
-    dist = torch.softmax(dist, dim=-1)   # [batch_size*group_num, group_size, n_centroids]
-    return dist
 
 def test_batch_gemm_softmax():
-    batch_size = 16
-    group_num = 8
-    group_size = 4
-    n_clusters = 8200   # must be multiple of 8
-    dim = 128
+    """Verify FP32 centroid logits and fused reduce+mask scores against PyTorch."""
+    bc = B * G
+    alpha = 1.0 / math.sqrt(D)
+    n_tiles = (NC + 255) // 256
 
-    queries = torch.randn((batch_size*group_num, group_size, dim), device='cuda', dtype=DTYPE).contiguous()
-    centroids = torch.randn((batch_size*group_num, n_clusters, dim), device='cuda', dtype=DTYPE).contiguous()
+    for dtype in DTYPES:
+        mask_value = torch.finfo(dtype).min
+        queries = torch.randn((bc, GS, D), device='cuda', dtype=dtype).contiguous()
+        centroids = torch.randn((bc, NC, D), device='cuda', dtype=dtype).contiguous()
+        gemm_o = torch.zeros((bc, GS, NC), device='cuda', dtype=torch.float32).contiguous()
+        norm = torch.zeros((bc, GS, n_tiles), device='cuda', dtype=torch.float32).contiguous()
+        sum_buf = torch.zeros((bc, GS, n_tiles), device='cuda', dtype=torch.float32).contiguous()
+        dist = torch.zeros((bc, NC), device='cuda', dtype=dtype).contiguous()
+        mask = (torch.rand((bc, NC), device='cuda') > 0.9).contiguous()
 
-    # buffer
-    gemm_o = torch.zeros((batch_size, group_num, group_size, n_clusters), device='cuda', dtype=DTYPE).contiguous()
-    softmax_o = torch.zeros((batch_size*group_num, group_size, n_clusters), device='cuda', dtype=DTYPE).contiguous()
-    n_clusters_256 = (n_clusters + 256 - 1) // 256
-    _norm = torch.zeros((batch_size*group_num, group_size, n_clusters_256), device='cuda', dtype=torch.float32).contiguous()
-    _sum = torch.zeros((batch_size*group_num, group_size, n_clusters_256), device='cuda', dtype=torch.float32).contiguous()
+        # CUDA fused kernel: Q @ C^T -> FP32 logits (gemm_o) + softmax/sum/mask -> dist
+        batch_gemm_softmax(queries, centroids, gemm_o, norm, sum_buf, dist, mask,
+                           bc, GS, NC, D, alpha, mask_value)
+
+        # PyTorch reference
+        logits_ref = torch.bmm(queries.float(), centroids.float().transpose(1, 2)) * alpha
+        probs_ref = torch.softmax(logits_ref.to(dtype).float(), dim=-1)
+        dist_ref = torch.sum(probs_ref, dim=1).to(dtype)
+        dist_ref.masked_fill_(mask, mask_value)
+
+        assert gemm_o.shape == logits_ref.shape
+        assert torch.allclose(gemm_o, logits_ref, atol=1e-4, rtol=1e-4), \
+            f"logits max_diff={torch.max(torch.abs(gemm_o - logits_ref))}"
+        assert dist.shape == dist_ref.shape
+        assert torch.all(dist[mask] == mask_value), "masked positions should equal mask_value"
+        unmasked = ~mask
+        tol = 1e-3 if dtype == torch.float16 else 4e-3
+        assert torch.allclose(dist[unmasked], dist_ref[unmasked], atol=tol, rtol=tol), \
+            f"dist max_diff={torch.max(torch.abs(dist[unmasked] - dist_ref[unmasked]))}"
+
+
+def benchmark(batch_size=16, group_num=8, group_size=4, n_clusters=8200, dim=128,
+              dtype=torch.bfloat16, n_warmup=20, n_iter=200):
+    """Compare CUDA kernel latency against PyTorch reference."""
+    bc = batch_size * group_num
+    alpha = 1.0 / math.sqrt(dim)
+    mask_value = torch.finfo(dtype).min
+    n_tiles = (n_clusters + 255) // 256
+
+    queries = torch.randn((bc, group_size, dim), device='cuda', dtype=dtype).contiguous()
+    centroids = torch.randn((bc, n_clusters, dim), device='cuda', dtype=dtype).contiguous()
+    gemm_o = torch.zeros((bc, group_size, n_clusters), device='cuda', dtype=torch.float32).contiguous()
+    norm = torch.zeros((bc, group_size, n_tiles), device='cuda', dtype=torch.float32).contiguous()
+    sum_buf = torch.zeros((bc, group_size, n_tiles), device='cuda', dtype=torch.float32).contiguous()
+    dist = torch.zeros((bc, n_clusters), device='cuda', dtype=dtype).contiguous()
+    mask = (torch.rand((bc, n_clusters), device='cuda') > 0.9).contiguous()
+
+    # PyTorch timing
+    for _ in range(n_warmup):
+        logits = torch.bmm(queries, centroids.transpose(1, 2)) * alpha
+        torch.sum(torch.softmax(logits, dim=-1, dtype=torch.float32), dim=1).to(dtype).masked_fill_(mask, mask_value)
     torch.cuda.synchronize()
-
-    start = time.time()
-    batch_gemm_softmax(queries, centroids, gemm_o, _norm, _sum, softmax_o, 
-                       batch_size*group_num, group_size, n_clusters, dim, 1/math.sqrt(dim), 0)
+    s, e = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+    s.record()
+    for _ in range(n_iter):
+        logits = torch.bmm(queries, centroids.transpose(1, 2)) * alpha
+        torch.sum(torch.softmax(logits, dim=-1, dtype=torch.float32), dim=1).to(dtype).masked_fill_(mask, mask_value)
+    e.record()
     torch.cuda.synchronize()
-    print(f"cuda time {1000*(time.time() - start):.4f} ms")
-    
-    start = time.time()
-    softmax_ref = torch_batch_gemm_softmax(queries, centroids)
-    torch.cuda.synchronize()
-    print(f"torch time {1000*(time.time() - start):.4f} ms")
+    t_torch = s.elapsed_time(e) / n_iter
 
-    assert softmax_o.shape == softmax_ref.shape, f"shape mismatch: {softmax_o.shape.shape} vs {softmax_ref.shape.shape}"
-    assert torch.allclose(softmax_o, softmax_ref, atol=1e-3), f"{torch.max(torch.abs(softmax_o - softmax_ref))}"
+    # CUDA timing
+    for _ in range(n_warmup):
+        batch_gemm_softmax(queries, centroids, gemm_o, norm, sum_buf, dist, mask,
+                           bc, group_size, n_clusters, dim, alpha, mask_value)
+    torch.cuda.synchronize()
+    s.record()
+    for _ in range(n_iter):
+        batch_gemm_softmax(queries, centroids, gemm_o, norm, sum_buf, dist, mask,
+                           bc, group_size, n_clusters, dim, alpha, mask_value)
+    e.record()
+    torch.cuda.synchronize()
+    t_cuda = s.elapsed_time(e) / n_iter
+
+    print(f"Benchmark (B={batch_size}, G={group_num}, GS={group_size}, NC={n_clusters}, D={dim}):")
+    print(f"  PyTorch: {t_torch:.4f} ms | CUDA: {t_cuda:.4f} ms | Speedup: {t_torch / t_cuda:.2f}x")
 
 
 if __name__ == "__main__":
+    torch.manual_seed(2025)
     for _ in range(10):
         test_batch_gemm_softmax()
-        print("pass")
+    print("pass")
+    benchmark()
