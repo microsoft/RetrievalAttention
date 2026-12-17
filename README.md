@@ -1,12 +1,12 @@
 <div align="center">
-  <img src="asserts/retroinfer_logo.png" width="500"/>
+  <img src="assets/retroinfer_logo.png" width="500"/>
 </div>
 
 <h1 align="center">RetroInfer: Vector-Indexed Sparse Attention for Scalable Long-Context LLM Inference</h1>
 
 <p align="center">
     | <a href="https://baotonglu.github.io/RetroInfer_page/RetroInfer.html"><b>Project Page</b></a> |
-    <a href="https://arxiv.org/pdf/2505.0292"><b>RetroInfer Paper</b></a> |
+    <a href="https://www.vldb.org/pvldb/vol19/p1016-lu.pdf"><b>RetroInfer Paper</b></a> |
     <a href="https://arxiv.org/pdf/2612.25912"><b>RetroInferV2 Paper</b></a> |
 </p>
 
@@ -24,12 +24,24 @@
 
 Other optimizations include faster segmented clustering, adaptive KV offloading, dynamic GPU cache sizing, 2MB hugepage-backed pinned memory allocation (7-8x faster) and NUMA-aware memory allocation. Try RetroInferV2 and supercharge your long-context LLM decoding!
 
+<div align="center">
+  <img src="assets/retroinferv2.png" width="750"/>
+  <p><em>RetroInferV2 Overview</em></p>
+</div>
+
 ---
 
-**[2025/5]** We opensource [RetroInfer](https://arxiv.org/pdf/2505.02922), a novel system that rethinks the KV cache as vector storage within a GPU–CPU co-execution setup to accelerate long-context LLM inference. It exploits the inherent sparsity of the attention mechanism and introduces an **A**ttention-a**W**are **VE**ctor index (*wave index*) that enables efficient and accurate retrieval of critical tokens from the KV cache. Complementing this is the *wave buffer*, which coordinates KV cache placement and overlaps computation and data transfer across GPU and CPU to sustain high throughput. Key ideas behind RetroInfer include:
+**[2025/5]** We opensource [RetroInfer](https://www.vldb.org/pvldb/vol19/p1016-lu.pdf), a novel system that rethinks the KV cache as vector storage within a GPU–CPU co-execution setup to accelerate long-context LLM inference. It exploits the inherent sparsity of the attention mechanism and introduces an **A**ttention-a**W**are **VE**ctor index (*wave index*) that enables efficient and accurate retrieval of critical tokens from the KV cache. Complementing this is the *wave buffer*, which coordinates KV cache placement and overlaps computation and data transfer across GPU and CPU to sustain high throughput. Key ideas behind RetroInfer include:
 - Attention is split into three zones: `steady`, `retrieval`, and `estimation`, allowing us to handle dynamic sparsity with *accuracy-bounded attention estimation*.
 - By leveraging coarse-grained spatial locality in attention, we design a lightweight *segmented clustering* algorithm for low-overhead index construction and updates.
 - Highly-optimized CUDA kernels to support fast GPU–CPU data movement and sustain high throughput.
+
+<div align="center">
+  <p>
+    <img src="assets/retroinferv1_1.png" width="47%"/>&nbsp;&nbsp;<img src="assets/retroinferv1_2.png" width="46%"/>
+  </p>
+  <p><em>RetroInfer Architecture</em></p>
+</div>
 
 
 ## :zap: Getting Started
