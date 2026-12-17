@@ -17,17 +17,19 @@
 
 ## :fire: News
 
-**[2025/5]** We opensource [RetroInfer](https://arxiv.org/pdf/2505.02922), a novel system that rethinks the KV cache as vector storage within a GPU–CPU co-execution setup to accelerate long-context LLM inference. It exploits the inherent sparsity of the attention mechanism and introduces an **A**ttention-a**W**are **VE**ctor index (*wave index*) that enables efficient and accurate retrieval of critical tokens from the KV cache. Complementing this is the *wave buffer*, which coordinates KV cache placement and overlaps computation and data transfer across GPU and CPU to sustain high throughput. Key ideas behind RetroInfer include:
-- Attention is split into three zones: `steady`, `retrieval`, and `estimation`, allowing us to handle dynamic sparsity with *accuracy-bounded attention estimation*.
-- By leveraging coarse-grained spatial locality in attention, we design a lightweight *segmented clustering* algorithm for low-overhead index construction and updates.
-- Highly-optimized CUDA kernels to support fast GPU–CPU data movement and sustain high throughput.
-
 **[2026/12]** We are excited to release [RetroInferV2](https://arxiv.org/pdf/2612.25912), delivering stronger long-context accuracy and up to 67% higher peak decoding throughput than V1. Key algorithmic and system upgrades include:
 1. **Second-Order Attention Estimation**: augments the Meta Index with diagonal cluster key variance to correct the residual error of V1's first-order estimation.
 2. **GPU-Side CLOCK Cache Management**: moves cache control logic entirely to the GPU via a parallel CLOCK kernel, accelerating cache management by up to 7.3x and enabling full-path CUDA Graph capture.
 3. **Fused Sparse Attention**: unifies exact and estimated attention in a single unified kernel that streams scattered GPU/CPU KV blocks directly into shared memory without intermediate Execution Buffer copies, cutting attention latency by up to 81.7%.
 
 Other optimizations include faster segmented clustering, adaptive KV offloading, dynamic GPU cache sizing, 2MB hugepage-backed pinned memory allocation (7-8x faster) and NUMA-aware memory allocation. Try RetroInferV2 and supercharge your long-context LLM decoding!
+
+---
+
+**[2025/5]** We opensource [RetroInfer](https://arxiv.org/pdf/2505.02922), a novel system that rethinks the KV cache as vector storage within a GPU–CPU co-execution setup to accelerate long-context LLM inference. It exploits the inherent sparsity of the attention mechanism and introduces an **A**ttention-a**W**are **VE**ctor index (*wave index*) that enables efficient and accurate retrieval of critical tokens from the KV cache. Complementing this is the *wave buffer*, which coordinates KV cache placement and overlaps computation and data transfer across GPU and CPU to sustain high throughput. Key ideas behind RetroInfer include:
+- Attention is split into three zones: `steady`, `retrieval`, and `estimation`, allowing us to handle dynamic sparsity with *accuracy-bounded attention estimation*.
+- By leveraging coarse-grained spatial locality in attention, we design a lightweight *segmented clustering* algorithm for low-overhead index construction and updates.
+- Highly-optimized CUDA kernels to support fast GPU–CPU data movement and sustain high throughput.
 
 
 ## :zap: Getting Started
@@ -241,6 +243,7 @@ If you find this project helpful, please cite our papers:
   year={2026}
 }
 ```
+
 
 ## Contributing
 This project welcomes contributions and suggestions.  Most contributions require you to agree to a Contributor License Agreement (CLA) declaring that you have the right to, and actually do, grant us the rights to use your contribution. For details, visit https://cla.opensource.microsoft.com.
