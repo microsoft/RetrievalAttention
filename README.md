@@ -1,14 +1,14 @@
-# RetroInfer
-
-[RetroInfer](https://arxiv.org/pdf/2505.02922) is a novel system that rethinks the KV cache as vector storage within a GPU–CPU co-execution setup to accelerate long-context LLM inference. It exploits the inherent sparsity of the attention mechanism and introduces an **A**ttention-a**W**are **VE**ctor index (*wave index*) that enables efficient and accurate retrieval of critical tokens from the KV cache. Complementing this is the *wave buffer*, which coordinates KV cache placement and overlaps computation and data transfer across GPU and CPU to sustain high throughput. Key ideas behind RetroInfer include:
-- Attention is split into three zones: `steady`, `retrieval`, and `estimation`, allowing us to handle dynamic sparsity with *accuracy-bounded attention estimation*.
-- By leveraging coarse-grained spatial locality in attention, we design a lightweight *segmented clustering* algorithm for low-overhead index construction and updates.
-- Highly-optimized CUDA kernels to support fast GPU–CPU data movement and sustain high throughput.
-
 <div align="center">
-  <img src="asserts/RetroInfer.png" width="500"/>
-  <p><em>RetroInfer Architecture.</em></p>
+  <img src="assets/retroinfer_logo.png" width="500"/>
 </div>
+
+<h1 align="center">RetroInfer: Vector-Indexed Sparse Attention for Scalable Long-Context LLM Inference</h1>
+
+<p align="center">
+    | <a href="https://baotonglu.github.io/RetroInfer_page/RetroInfer.html"><b>Project Page</b></a> |
+    <a href="https://www.vldb.org/pvldb/vol19/p1016-lu.pdf"><b>RetroInfer Paper</b></a> |
+    <a href="https://arxiv.org/pdf/2612.25912"><b>RetroInferV2 Paper</b></a> |
+</p>
 
 
 > [!IMPORTANT]
@@ -17,12 +17,31 @@
 
 ## :fire: News
 
-**[2026/12]** We are excited to release **RetroInferV2**, delivering stronger long-context accuracy and up to 67% higher peak decoding throughput than V1. Key algorithmic and system upgrades include:
+**[2026/12]** We are excited to release [RetroInferV2](https://arxiv.org/pdf/2612.25912), delivering stronger long-context accuracy and up to 67% higher peak decoding throughput than V1. Key algorithmic and system upgrades include:
 1. **Second-Order Attention Estimation**: augments the Meta Index with diagonal cluster key variance to correct the residual error of V1's first-order estimation.
 2. **GPU-Side CLOCK Cache Management**: moves cache control logic entirely to the GPU via a parallel CLOCK kernel, accelerating cache management by up to 7.3x and enabling full-path CUDA Graph capture.
 3. **Fused Sparse Attention**: unifies exact and estimated attention in a single unified kernel that streams scattered GPU/CPU KV blocks directly into shared memory without intermediate Execution Buffer copies, cutting attention latency by up to 81.7%.
 
 Other optimizations include faster segmented clustering, adaptive KV offloading, dynamic GPU cache sizing, 2MB hugepage-backed pinned memory allocation (7-8x faster) and NUMA-aware memory allocation. Try RetroInferV2 and supercharge your long-context LLM decoding!
+
+<div align="center">
+  <img src="assets/retroinferv2.png" width="750"/>
+  <p><em>RetroInferV2 Overview</em></p>
+</div>
+
+---
+
+**[2025/5]** We opensource [RetroInfer](https://www.vldb.org/pvldb/vol19/p1016-lu.pdf), a novel system that rethinks the KV cache as vector storage within a GPU–CPU co-execution setup to accelerate long-context LLM inference. It exploits the inherent sparsity of the attention mechanism and introduces an **A**ttention-a**W**are **VE**ctor index (*wave index*) that enables efficient and accurate retrieval of critical tokens from the KV cache. Complementing this is the *wave buffer*, which coordinates KV cache placement and overlaps computation and data transfer across GPU and CPU to sustain high throughput. Key ideas behind RetroInfer include:
+- Attention is split into three zones: `steady`, `retrieval`, and `estimation`, allowing us to handle dynamic sparsity with *accuracy-bounded attention estimation*.
+- By leveraging coarse-grained spatial locality in attention, we design a lightweight *segmented clustering* algorithm for low-overhead index construction and updates.
+- Highly-optimized CUDA kernels to support fast GPU–CPU data movement and sustain high throughput.
+
+<div align="center">
+  <p>
+    <img src="assets/retroinferv1_1.png" width="47%"/>&nbsp;&nbsp;<img src="assets/retroinferv1_2.png" width="46%"/>
+  </p>
+  <p><em>RetroInfer Architecture</em></p>
+</div>
 
 
 ## :zap: Getting Started
@@ -207,6 +226,15 @@ This repository provides a flexible inference framework that allows users to eas
 ## :bulb: Reference
 If you find this project helpful, please cite our papers:
 ```bibtex
+@misc{chen2026retroinferv2,
+  title={RetroInferV2: A Faster and More Accurate Sparse Attention Engine via Second-Order Estimation and GPU-Centric Fused Execution}, 
+  author={Yaoqi Chen and Baotong Lu and Qianxi Zhang and Qi Chen},
+  year={2026},
+  eprint={2612.25912},
+  archivePrefix={arXiv},
+  url={https://arxiv.org/abs/2612.25912}, 
+}
+
 @article{chen2026retroinfer,
   title={RetroInfer: A Vector Storage Engine for Scalable Long-Context LLM Inference},
   author={Chen, Yaoqi and Zhang, Jinkai and Lu, Baotong and Zhang, Qianxi and Zhang, Chengruidong and Liu, Jing and Luo, Jingjia and Liu, Di and Jiang, Huiqiang and Chen, Qi and others},
@@ -228,22 +256,13 @@ If you find this project helpful, please cite our papers:
 }
 ```
 
+
 ## Contributing
-This project welcomes contributions and suggestions.  Most contributions require you to agree to a
-Contributor License Agreement (CLA) declaring that you have the right to, and actually do, grant us
-the rights to use your contribution. For details, visit https://cla.opensource.microsoft.com.
+This project welcomes contributions and suggestions.  Most contributions require you to agree to a Contributor License Agreement (CLA) declaring that you have the right to, and actually do, grant us the rights to use your contribution. For details, visit https://cla.opensource.microsoft.com.
 
-When you submit a pull request, a CLA bot will automatically determine whether you need to provide
-a CLA and decorate the PR appropriately (e.g., status check, comment). Simply follow the instructions
-provided by the bot. You will only need to do this once across all repos using our CLA.
+When you submit a pull request, a CLA bot will automatically determine whether you need to provide a CLA and decorate the PR appropriately (e.g., status check, comment). Simply follow the instructions provided by the bot. You will only need to do this once across all repos using our CLA.
 
-This project has adopted the [Microsoft Open Source Code of Conduct](https://opensource.microsoft.com/codeofconduct/).
-For more information see the [Code of Conduct FAQ](https://opensource.microsoft.com/codeofconduct/faq/) or
-contact [opencode@microsoft.com](mailto:opencode@microsoft.com) with any additional questions or comments.
+This project has adopted the [Microsoft Open Source Code of Conduct](https://opensource.microsoft.com/codeofconduct/). For more information see the [Code of Conduct FAQ](https://opensource.microsoft.com/codeofconduct/faq/) or contact [opencode@microsoft.com](mailto:opencode@microsoft.com) with any additional questions or comments.
 
 ## Trademarks
-This project may contain trademarks or logos for projects, products, or services. Authorized use of Microsoft 
-trademarks or logos is subject to and must follow 
-[Microsoft's Trademark & Brand Guidelines](https://www.microsoft.com/en-us/legal/intellectualproperty/trademarks/usage/general).
-Use of Microsoft trademarks or logos in modified versions of this project must not cause confusion or imply Microsoft sponsorship.
-Any use of third-party trademarks or logos are subject to those third-party's policies.
+This project may contain trademarks or logos for projects, products, or services. Authorized use of Microsoft trademarks or logos is subject to and must follow [Microsoft's Trademark & Brand Guidelines](https://www.microsoft.com/en-us/legal/intellectualproperty/trademarks/usage/general). Use of Microsoft trademarks or logos in modified versions of this project must not cause confusion or imply Microsoft sponsorship. Any use of third-party trademarks or logos are subject to those third-party's policies.
